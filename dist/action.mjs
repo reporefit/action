@@ -9,9 +9,9 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { join as join3 } from "node:path";
 
 // ../core/src/types.ts
-var SCHEMA_VERSION = "0.1.0";
-var ENGINE_VERSION = "0.2.0";
-var RULESET_VERSION = "2026.11.2-m2";
+var SCHEMA_VERSION = "0.2.0";
+var ENGINE_VERSION = "0.3.0";
+var RULESET_VERSION = "2026.12.1";
 
 // ../core/src/input/limits.ts
 var MiB = 1024 * 1024;

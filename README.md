@@ -7,8 +7,8 @@ The same engine as the free web scanner at https://reporefit.com. Nothing is upl
 ## Command line (Node 20+, Windows, macOS, Linux)
 
 ```sh
-npx -y github:reporefit/action scan     # check the current folder
-npm install -g github:reporefit/action  # or install once (then: reporefit ...)
+npx -y reporefit scan     # check the current folder
+npm install -g reporefit  # or install once (then: reporefit ...)
 reporefit scan --tool secrets --fail-on high
 reporefit fix > reporefit-fix-plan.md   # AI fix plan for Claude Code, Codex and others
 reporefit badge               # README badge (counts only)
@@ -45,7 +45,7 @@ Inputs, outputs and examples: https://reporefit.com/en/github-actions/
 ## MCP server (Claude Code, Cursor, Codex)
 
 ```sh
-claude mcp add reporefit -- npx -y github:reporefit/action mcp
+claude mcp add reporefit -- npx -y reporefit mcp
 ```
 
 Tools: scan, generate_fix_instructions, list_rules, explain_rule. Local, read-only, no network.
@@ -55,4 +55,4 @@ Setup for other clients: https://reporefit.com/en/mcp/
 
 Every rule ID (for example `SEC-001`) is explained at https://reporefit.com/en/rules/
 
-RepoRefit 0.3.0 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md
+RepoRefit 0.3.1 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md

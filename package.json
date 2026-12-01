@@ -1,6 +1,6 @@
 {
   "name": "reporefit",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Check AI coding projects (instructions, tokens, secrets, MCP, dependencies, structure, deploy setup) on your own machine. Nothing is uploaded.",
   "type": "module",
   "bin": {
