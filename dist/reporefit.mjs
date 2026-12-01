@@ -27,7 +27,8 @@ var LIMITS = {
     maxLockfileBytes: 5 * MiB,
     targetMs: 6e4,
     hardTimeoutMs: 12e4,
-    maxGithubRequests: 40
+    maxGithubRequests: 40,
+    maxGithubRawReads: 1e3
   },
   mobile: {
     maxInputBytes: 10 * MiB,
@@ -38,7 +39,8 @@ var LIMITS = {
     maxLockfileBytes: 2 * MiB,
     targetMs: 3e4,
     hardTimeoutMs: 6e4,
-    maxGithubRequests: 40
+    maxGithubRequests: 40,
+    maxGithubRawReads: 300
   }
 };
 function limitsFor(profile, overrides = {}) {
@@ -3049,10 +3051,10 @@ function resolveAll(constructs2, events, context) {
   const called = [];
   let index2 = -1;
   while (++index2 < constructs2.length) {
-    const resolve2 = constructs2[index2].resolveAll;
-    if (resolve2 && !called.includes(resolve2)) {
-      events = resolve2(events, context);
-      called.push(resolve2);
+    const resolve3 = constructs2[index2].resolveAll;
+    if (resolve3 && !called.includes(resolve3)) {
+      events = resolve3(events, context);
+      called.push(resolve3);
     }
   }
   return events;
@@ -7740,19 +7742,42 @@ function gitignoreMatcher(text3) {
     return ignored;
   };
 }
-function checkSensitiveFiles(paths, gitignore, fromGithub) {
+var PUBLIC_ENV = /^(PUBLIC_|NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_|NUXT_PUBLIC_|GATSBY_)/;
+var TEST_DIR = /(^|\/)(test|tests|__tests__|spec|fixtures?|testdata|examples?|samples?)\//i;
+function holdsNothingSecret(kind, text3) {
+  if (text3 === void 0) return false;
+  const lines = text3.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith(";"));
+  if (kind === "env-file") {
+    return lines.every((l) => {
+      const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(l);
+      if (!m) return true;
+      const value = m[2].replace(/^["']|["']$/g, "").trim();
+      return value === "" || PUBLIC_ENV.test(m[1]);
+    });
+  }
+  if (kind === "package-auth") {
+    return !lines.some((l) => {
+      const m = /(?:_auth(?:Token)?|_password|password|username|token)\s*[:=]\s*(.*)$/i.exec(l);
+      return m !== null && m[1].trim() !== "" && !/^["']?\$\{[A-Za-z_][A-Za-z0-9_]*\}["']?$/.test(m[1].trim());
+    });
+  }
+  return false;
+}
+function checkSensitiveFiles(paths, gitignore, fromGithub, texts = /* @__PURE__ */ new Map()) {
   const ignored = gitignoreMatcher(gitignore);
   const findings = [];
   for (const path of [...paths].sort()) {
     const base2 = path.slice(path.lastIndexOf("/") + 1);
     const hit = SENSITIVE.find((s) => s.test(base2, path));
     if (!hit) continue;
+    if ((hit.kind === "env-file" || hit.kind === "package-auth" && /^\.(npmrc|pypirc)$/.test(base2)) && holdsNothingSecret(hit.kind, texts.get(path))) continue;
+    const testMaterial = hit.kind === "private-key-file" && TEST_DIR.test(path);
     const isIgnored = ignored(path);
     findings.push({
       id: `SEC-002-${fnv1a(`${path}:${hit.kind}`)}`,
       ruleId: "SEC-002",
       // On GitHub the file is committed whatever .gitignore says.
-      severity: fromGithub || !isIgnored ? "high" : "medium",
+      severity: testMaterial ? "low" : fromGithub || !isIgnored ? "high" : "medium",
       confidence: "medium",
       messageKey: fromGithub ? "sec002.committed" : isIgnored ? "sec002.ignoredButIncluded" : "sec002.notIgnored",
       params: { kind: hit.kind, path },
@@ -7974,7 +7999,7 @@ function checkSkills(docs) {
   });
   for (const doc of skills) {
     const fm = frontMatterFields(doc.text);
-    const folder = doc.path.split("/").slice(-2, -1)[0] ?? "";
+    const folder2 = doc.path.split("/").slice(-2, -1)[0] ?? "";
     if (!fm) {
       add(doc, "agt001.noFrontMatter", {}, "medium");
       continue;
@@ -7982,7 +8007,7 @@ function checkSkills(docs) {
     if (!fm.name) add(doc, "agt001.noName", {}, "medium");
     else {
       if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(fm.name) || fm.name.length > 64) add(doc, "agt001.badName", { name: fm.name }, "low");
-      if (folder && fm.name !== folder) add(doc, "agt001.nameFolder", { name: fm.name, folder }, "low");
+      if (folder2 && fm.name !== folder2) add(doc, "agt001.nameFolder", { name: fm.name, folder: folder2 }, "low");
     }
     if (!fm.description) add(doc, "agt001.noDescription", {}, "medium");
     else if (fm.description.length > 1024) add(doc, "agt001.longDescription", { length: fm.description.length }, "low");
@@ -8366,7 +8391,7 @@ function checkArchitecture(docs, index2) {
     });
   }
   const none = mods.length === 0;
-  const result = (ruleId, findings, total, scopeKey, extra) => ({
+  const result = (ruleId, findings, total, scopeKey2, extra) => ({
     ruleId,
     status: none ? "skipped" : findings.length ? "fail" : ruleId === "ARC-002" && unverified.length ? "partial" : "pass",
     eligible: mods.length,
@@ -8374,7 +8399,7 @@ function checkArchitecture(docs, index2) {
     findings,
     unverified: ruleId === "ARC-002" ? unverified : [],
     reason: none ? "arc.reason.noCode" : total > MAX_FINDINGS2 ? "arc.reason.capped" : extra ?? null,
-    scopeKey
+    scopeKey: scopeKey2
   });
   return {
     metrics: { modules: mods.length, imports, inCycles },
@@ -8493,7 +8518,7 @@ function checkDeploy(docs, index2) {
     if (index2.listComplete || index2.files.has(`${dirOf(d.path)}.dockerignore`))
       check("OPS-003", index2.files.has(`${dirOf(d.path)}.dockerignore`) || index2.files.has(".dockerignore"), "ops003.noIgnore", { path: d.path, line: 1, column: 1 }, { path: d.path }, "", "low");
   }
-  const result = (ruleId, scopeKey, noneReason) => {
+  const result = (ruleId, scopeKey2, noneReason) => {
     const n = applied[ruleId];
     const findings = found[ruleId];
     return {
@@ -8504,7 +8529,7 @@ function checkDeploy(docs, index2) {
       findings,
       unverified: [],
       reason: n === 0 ? noneReason : index2.listComplete ? null : "ops.reason.listIncomplete",
-      scopeKey
+      scopeKey: scopeKey2
     };
   };
   return {
@@ -8520,6 +8545,30 @@ function checkDeploy(docs, index2) {
 // ../core/src/rules/dependencies.ts
 var isLock = (p) => /(^|\/)package-lock\.json$|(^|\/)npm-shrinkwrap\.json$/.test(p);
 var isReq = (p) => /(^|\/)requirements[^/]*\.txt$/.test(p);
+var isPnpmLock = (p) => /(^|\/)pnpm-lock\.yaml$/.test(p);
+function fromPnpmLock(doc, out) {
+  let inPackages = false;
+  const seen = /* @__PURE__ */ new Set();
+  doc.text.split(/\r?\n/).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      inPackages = /^packages:\s*$/.test(raw);
+      return;
+    }
+    if (!inPackages) return;
+    const m = /^ {2}'?\/?((?:@[^/@'\s]+\/)?[^/@'\s(]+)[@/]([^/'\s(:]+)(?:\([^']*\))*'?:\s*$/.exec(raw);
+    if (!m) return;
+    const name = m[1];
+    const version = m[2];
+    if (/^(link:|file:|git\+|github:|https?:)/.test(version)) {
+      out.excluded.push({ source: doc.path, line: i + 1, name, reason: "local" });
+      return;
+    }
+    const key = `${name}@${version}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.packages.push({ ecosystem: "npm", name, version, source: doc.path, scoped: name.startsWith("@") });
+  });
+}
 function fromPackageLock(doc, out) {
   let json;
   try {
@@ -8575,6 +8624,9 @@ function extractDependencies(docs) {
     if (isLock(doc.path)) {
       out.lockfiles.push(doc.path);
       fromPackageLock(doc, out);
+    } else if (isPnpmLock(doc.path)) {
+      out.lockfiles.push(doc.path);
+      fromPnpmLock(doc, out);
     } else if (isReq(doc.path)) {
       out.lockfiles.push(doc.path);
       fromRequirements(doc, out);
@@ -9155,7 +9207,7 @@ function duplicatePreviews(docs, findings, instructionPaths) {
   const previews = [];
   for (const finding of findings) {
     if (finding.recommendation.messageKey !== "md002.fix.review") continue;
-    const locations = [finding.location, ...finding.related ?? []].filter((loc) => byPath2.has(loc.path));
+    const locations = [finding.location, ...finding.related ?? []].filter((loc2) => byPath2.has(loc2.path));
     const first = locations[0];
     if (!first || first.column !== 1) continue;
     const keepLines = linesAt(first.path);
@@ -9174,10 +9226,10 @@ function duplicatePreviews(docs, findings, instructionPaths) {
   }
   return previews;
 }
-function measurableContext(report, platform, folder) {
+function measurableContext(report, platform, folder2) {
   const metrics = report.metrics.tokens;
   if (!metrics || report.coverage.partial || !report.coverage.listComplete) return null;
-  const ctx = activeContext(platform, folder, metrics.docs);
+  const ctx = activeContext(platform, folder2, metrics.docs);
   if (!ctx.files.length || ctx.totalTokens === null || ctx.conditional.length || ctx.notes.includes("ai.note.depthLimit")) return null;
   const docs = new Map(metrics.docs.map((doc) => [doc.path, doc]));
   for (const file of ctx.files) {
@@ -9261,15 +9313,17 @@ async function runScan(adapter, ctx) {
   const listed = new Set(adapter.files.filter((f) => f.excluded !== "unsafe-path").map((f) => f.path));
   const mdPartial = stoppedEarly || readFailures > 0;
   const md001 = checkHeadings(mdDocs, eligibleMd, mdPartial);
-  const md002 = checkDuplicates(mdDocs, eligibleMd, mdPartial);
   const md003 = checkRelativeLinks(mdDocs, { files: listed, directories: adapter.directories, listComplete: adapter.listComplete }, eligibleMd, mdPartial);
   const agents = runAgentRules({ docs: mdDocs, files: listed, listComplete: adapter.listComplete });
+  const contextPaths = new Set(agents.metrics.docs.map((d) => d.path));
+  const contextDocs = mdDocs.filter((d) => contextPaths.has(d.path));
+  const md002 = checkDuplicates(contextDocs, contextDocs.length, mdPartial);
   const deps = extractDependencies(docs);
   const dup = checkDuplicateCode(docs);
   const arc = checkArchitecture(docs, { files: listed, listComplete: adapter.listComplete });
   const ops = checkDeploy(docs, { files: listed, listComplete: adapter.listComplete });
   const sec001 = checkSecrets(docs, candidates.length, mdPartial);
-  const sec002 = checkSensitiveFiles([...listed], docs.find((d) => d.path === ".gitignore")?.text ?? null, adapter.kind === "github");
+  const sec002 = checkSensitiveFiles([...listed], docs.find((d) => d.path === ".gitignore")?.text ?? null, adapter.kind === "github", new Map(docs.map((d) => [d.path, d.text])));
   agents.metrics.duplicatePreviews = duplicatePreviews(mdDocs, md002.findings, new Set(agents.metrics.docs.map((doc) => doc.path)));
   const partial = !adapter.listComplete || reasons.length > 0;
   const coverage = {
@@ -9366,6 +9420,7 @@ var en2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "Also at",
+  "report.ruleDoc": "About this rule",
   "report.ai.title": "AI instruction files and token estimate",
   "report.ai.method": "Method",
   "report.ai.methodNote": "Estimate only: each CJK character counts 1, every other non-space run counts ceil(length/4). Real model tokenizers differ. Not usage or cost.",
@@ -9441,6 +9496,7 @@ var ko2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\uB2E4\uB978 \uC704\uCE58",
+  "report.ruleDoc": "\uADDC\uCE59 \uC124\uBA85",
   "report.ai.title": "AI \uC9C0\uC2DC \uD30C\uC77C\uACFC \uD1A0\uD070 \uCD94\uC815",
   "report.ai.method": "\uBC29\uC2DD",
   "report.ai.methodNote": "\uCD94\uC815\uAC12\uC785\uB2C8\uB2E4. \uD55C\uC911\uC77C \uBB38\uC790\uB294 1, \uADF8 \uBC16\uC758 \uACF5\uBC31 \uC5C6\uB294 \uB369\uC5B4\uB9AC\uB294 ceil(\uAE38\uC774/4)\uB85C \uC149\uB2C8\uB2E4. \uC2E4\uC81C \uBAA8\uB378 tokenizer\uC640 \uB2E4\uB974\uBA70 \uC0AC\uC6A9\uB7C9\xB7\uBE44\uC6A9\uC774 \uC544\uB2D9\uB2C8\uB2E4.",
@@ -9516,6 +9572,7 @@ var ja2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\u307B\u304B\u306E\u4F4D\u7F6E",
+  "report.ruleDoc": "\u898F\u5247\u306E\u8AAC\u660E",
   "report.ai.title": "AI \u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3068\u30C8\u30FC\u30AF\u30F3\u63A8\u5B9A",
   "report.ai.method": "\u65B9\u5F0F",
   "report.ai.methodNote": "\u63A8\u5B9A\u5024\u3067\u3059\u3002CJK \u6587\u5B57\u306F 1\u3001\u305D\u308C\u4EE5\u5916\u306E\u7A7A\u767D\u3092\u542B\u307E\u306A\u3044\u307E\u3068\u307E\u308A\u306F ceil(\u9577\u3055/4) \u3068\u6570\u3048\u307E\u3059\u3002\u5B9F\u969B\u306E\u30E2\u30C7\u30EB\u306E tokenizer \u3068\u306F\u7570\u306A\u308A\u3001\u4F7F\u7528\u91CF\u30FB\u8CBB\u7528\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
@@ -9591,6 +9648,7 @@ var zh2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\u5176\u4ED6\u4F4D\u7F6E",
+  "report.ruleDoc": "\u89C4\u5219\u8BF4\u660E",
   "report.ai.title": "AI \u6307\u4EE4\u6587\u4EF6\u4E0E token \u4F30\u7B97",
   "report.ai.method": "\u65B9\u6CD5",
   "report.ai.methodNote": "\u4EC5\u4E3A\u4F30\u7B97:\u6BCF\u4E2A\u4E2D\u65E5\u97E9\u5B57\u7B26\u8BA1 1,\u5176\u4ED6\u4E0D\u542B\u7A7A\u767D\u7684\u7247\u6BB5\u8BA1 ceil(\u957F\u5EA6/4)\u3002\u4E0E\u5B9E\u9645\u6A21\u578B tokenizer \u4E0D\u540C,\u4E0D\u4EE3\u8868\u7528\u91CF\u6216\u8D39\u7528\u3002",
@@ -9707,7 +9765,7 @@ var enT = {
   "agt002.fix": "Pick one {topic} rule, keep it in one shared file and remove the others.",
   "rule.DEP-001": "Pinned dependency versions",
   "rule.DEP-002": "Known vulnerabilities (OSV)",
-  "dep001.scope": "Reads exact versions from npm package-lock.json and Python requirements*.txt on your device. Ranges, local paths and URLs are listed as excluded.",
+  "dep001.scope": "Reads exact versions from npm package-lock.json, pnpm-lock.yaml and Python requirements*.txt on your device. Ranges, local paths and URLs are listed as excluded.",
   "dep002.scope": "Looks up only the packages you select on OSV (osv.dev), sending ecosystem, name and exact version.",
   "dep001.unpinned": '"{name}" has no exact version, so it cannot be checked.',
   "dep001.unpinned.fix": 'Pin "{name}" with == to the version you use (or generate a lock file).',
@@ -9756,7 +9814,7 @@ var enT = {
   "sec002.notIgnored": '{path} ("{kind}") is in the project and not covered by .gitignore.',
   "sec002.ignoredButIncluded": '{path} ("{kind}") is covered by .gitignore but is included in this archive.',
   "sec002.committed": '{path} ("{kind}") is committed to this GitHub repository.',
-  "sec002.fix.remove": "Remove {path} from the repository, rotate any secrets it held, and add it to .gitignore.",
+  "sec002.fix.remove": "If {path} holds real secrets, remove it from the repository, rotate them and add it to .gitignore. If it only holds public values, you can leave it.",
   "sec002.fix.share": "Leave {path} out of ZIP files you share, or confirm it holds no real secrets."
 };
 var koT = {
@@ -9853,7 +9911,7 @@ var koT = {
   "agt002.fix": "{topic} \uADDC\uCE59\uC744 \uD558\uB098\uB85C \uC815\uD574 \uACF5\uD1B5 \uD30C\uC77C \uD55C \uACF3\uC5D0\uB9CC \uB0A8\uAE30\uACE0 \uB098\uBA38\uC9C0\uB294 \uC9C0\uC6B0\uC138\uC694.",
   "rule.DEP-001": "\uC758\uC874\uC131 \uBC84\uC804 \uACE0\uC815",
   "rule.DEP-002": "\uC54C\uB824\uC9C4 \uCDE8\uC57D\uC810(OSV)",
-  "dep001.scope": "npm package-lock.json\uACFC Python requirements*.txt\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4. \uBC94\uC704 \uBC84\uC804, \uB85C\uCEEC \uACBD\uB85C, URL\uC740 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
+  "dep001.scope": "npm package-lock.json, pnpm-lock.yaml, Python requirements*.txt\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4. \uBC94\uC704 \uBC84\uC804, \uB85C\uCEEC \uACBD\uB85C, URL\uC740 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
   "dep002.scope": "\uACE0\uB978 \uD328\uD0A4\uC9C0\uB9CC OSV(osv.dev)\uC5D0 \uC870\uD68C\uD558\uBA70, \uC0DD\uD0DC\uACC4\xB7\uC774\uB984\xB7\uC815\uD655\uD55C \uBC84\uC804\uB9CC \uBCF4\uB0C5\uB2C8\uB2E4.",
   "dep001.unpinned": '"{name}"\uC5D0 \uC815\uD655\uD55C \uBC84\uC804\uC774 \uC5C6\uC5B4 \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.',
   "dep001.unpinned.fix": '"{name}"\uC744(\uB97C) \uC2E4\uC81C \uC4F0\uB294 \uBC84\uC804\uC73C\uB85C == \uACE0\uC815\uD558\uAC70\uB098 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uB9CC\uB4DC\uC138\uC694.',
@@ -9902,7 +9960,7 @@ var koT = {
   "sec002.notIgnored": '{path}("{kind}")\uC774(\uAC00) \uD504\uB85C\uC81D\uD2B8\uC5D0 \uC788\uACE0 .gitignore\uC5D0 \uD3EC\uD568\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.',
   "sec002.ignoredButIncluded": '{path}("{kind}")\uC740(\uB294) .gitignore\uC5D0 \uC788\uC9C0\uB9CC \uC774 \uC555\uCD95 \uD30C\uC77C\uC5D0 \uB4E4\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.',
   "sec002.committed": '{path}("{kind}")\uC774(\uAC00) \uC774 GitHub \uC800\uC7A5\uC18C\uC5D0 \uCEE4\uBC0B\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.',
-  "sec002.fix.remove": "\uC800\uC7A5\uC18C\uC5D0\uC11C {path}\uC744(\uB97C) \uC9C0\uC6B0\uACE0, \uADF8 \uC548\uC758 \uBE44\uBC00 \uD0A4\uB97C \uAD50\uCCB4\uD55C \uB4A4 .gitignore\uC5D0 \uCD94\uAC00\uD558\uC138\uC694.",
+  "sec002.fix.remove": "{path}\uC5D0 \uC2E4\uC81C \uBE44\uBC00\uAC12\uC774 \uC788\uB2E4\uBA74 \uC800\uC7A5\uC18C\uC5D0\uC11C \uC9C0\uC6B0\uACE0 \uAC12\uC744 \uAD50\uCCB4\uD55C \uB4A4 .gitignore\uC5D0 \uCD94\uAC00\uD558\uC138\uC694. \uACF5\uAC1C\uD574\uB3C4 \uB418\uB294 \uAC12\uB9CC \uC788\uB2E4\uBA74 \uADF8\uB300\uB85C \uB46C\uB3C4 \uB3FC\uC694.",
   "sec002.fix.share": "\uACF5\uC720\uD558\uB294 ZIP\uC5D0\uC11C {path}\uC744(\uB97C) \uBE7C\uAC70\uB098, \uC2E4\uC81C \uBE44\uBC00 \uC815\uBCF4\uAC00 \uC5C6\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694."
 };
 var jaT = {
@@ -9999,7 +10057,7 @@ var jaT = {
   "agt002.fix": "{topic} \u306E\u30EB\u30FC\u30EB\u3092 1 \u3064\u306B\u6C7A\u3081\u3001\u5171\u901A\u30D5\u30A1\u30A4\u30EB 1 \u304B\u6240\u3060\u3051\u306B\u6B8B\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "rule.DEP-001": "\u4F9D\u5B58\u95A2\u4FC2\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u56FA\u5B9A",
   "rule.DEP-002": "\u65E2\u77E5\u306E\u8106\u5F31\u6027(OSV)",
-  "dep001.scope": "npm \u306E package-lock.json \u3068 Python \u306E requirements*.txt \u304B\u3089\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001URL \u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
+  "dep001.scope": "npm \u306E package-lock.json\u3001pnpm-lock.yaml \u3068 Python \u306E requirements*.txt \u304B\u3089\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001URL \u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
   "dep002.scope": "\u9078\u3093\u3060\u30D1\u30C3\u30B1\u30FC\u30B8\u3060\u3051\u3092 OSV(osv.dev)\u306B\u7167\u4F1A\u3057\u3001\u30A8\u30B3\u30B7\u30B9\u30C6\u30E0\u30FB\u540D\u524D\u30FB\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3060\u3051\u3092\u9001\u308A\u307E\u3059\u3002",
   "dep001.unpinned": '"{name}" \u306B\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u304C\u306A\u3044\u305F\u3081\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3002',
   "dep001.unpinned.fix": '"{name}" \u3092\u4F7F\u7528\u4E2D\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306B == \u3067\u56FA\u5B9A\u3059\u308B\u304B\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u4F5C\u6210\u3057\u3066\u304F\u3060\u3055\u3044\u3002',
@@ -10048,7 +10106,7 @@ var jaT = {
   "sec002.notIgnored": '{path}("{kind}")\u304C\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306B\u3042\u308A\u3001.gitignore \u306E\u5BFE\u8C61\u306B\u306A\u3063\u3066\u3044\u307E\u305B\u3093\u3002',
   "sec002.ignoredButIncluded": '{path}("{kind}")\u306F .gitignore \u306E\u5BFE\u8C61\u3067\u3059\u304C\u3001\u3053\u306E\u30A2\u30FC\u30AB\u30A4\u30D6\u306B\u542B\u307E\u308C\u3066\u3044\u307E\u3059\u3002',
   "sec002.committed": '{path}("{kind}")\u304C\u3053\u306E GitHub \u30EA\u30DD\u30B8\u30C8\u30EA\u306B\u30B3\u30DF\u30C3\u30C8\u3055\u308C\u3066\u3044\u307E\u3059\u3002',
-  "sec002.fix.remove": "\u30EA\u30DD\u30B8\u30C8\u30EA\u304B\u3089 {path} \u3092\u524A\u9664\u3057\u3001\u542B\u307E\u308C\u3066\u3044\u305F\u8A8D\u8A3C\u60C5\u5831\u3092\u5DEE\u3057\u66FF\u3048\u3001.gitignore \u306B\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "sec002.fix.remove": "{path} \u306B\u672C\u7269\u306E\u79D8\u5BC6\u306E\u5024\u304C\u3042\u308B\u306A\u3089\u3001\u30EA\u30DD\u30B8\u30C8\u30EA\u304B\u3089\u524A\u9664\u3057\u3066\u5024\u3092\u5DEE\u3057\u66FF\u3048\u3001.gitignore \u306B\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u516C\u958B\u3057\u3066\u3088\u3044\u5024\u3060\u3051\u306A\u3089\u305D\u306E\u307E\u307E\u3067\u69CB\u3044\u307E\u305B\u3093\u3002",
   "sec002.fix.share": "\u5171\u6709\u3059\u308B ZIP \u304B\u3089 {path} \u3092\u9664\u304F\u304B\u3001\u5B9F\u969B\u306E\u6A5F\u5BC6\u60C5\u5831\u304C\u542B\u307E\u308C\u3066\u3044\u306A\u3044\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002"
 };
 var zhT = {
@@ -10145,7 +10203,7 @@ var zhT = {
   "agt002.fix": "\u786E\u5B9A\u4E00\u6761 {topic} \u89C4\u5219\uFF0C\u53EA\u5728\u4E00\u4E2A\u5171\u4EAB\u6587\u4EF6\u4E2D\u4FDD\u7559\uFF0C\u5220\u9664\u5176\u4ED6\u5199\u6CD5\u3002",
   "rule.DEP-001": "\u4F9D\u8D56\u7248\u672C\u56FA\u5B9A",
   "rule.DEP-002": "\u5DF2\u77E5\u6F0F\u6D1E\uFF08OSV\uFF09",
-  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6 npm package-lock.json \u548C Python requirements*.txt \u4E2D\u7684\u786E\u5207\u7248\u672C\u3002\u7248\u672C\u8303\u56F4\u3001\u672C\u5730\u8DEF\u5F84\u548C URL \u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
+  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6 npm package-lock.json\u3001pnpm-lock.yaml \u548C Python requirements*.txt \u4E2D\u7684\u786E\u5207\u7248\u672C\u3002\u7248\u672C\u8303\u56F4\u3001\u672C\u5730\u8DEF\u5F84\u548C URL \u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
   "dep002.scope": "\u53EA\u628A\u4F60\u9009\u62E9\u7684\u5305\u53D1\u9001\u5230 OSV\uFF08osv.dev\uFF09\u67E5\u8BE2\uFF0C\u4EC5\u5305\u542B\u751F\u6001\u7CFB\u7EDF\u3001\u540D\u79F0\u548C\u786E\u5207\u7248\u672C\u3002",
   "dep001.unpinned": '"{name}" \u6CA1\u6709\u786E\u5207\u7248\u672C\uFF0C\u65E0\u6CD5\u68C0\u67E5\u3002',
   "dep001.unpinned.fix": '\u7528 == \u5C06 "{name}" \u56FA\u5B9A\u5230\u5B9E\u9645\u4F7F\u7528\u7684\u7248\u672C\uFF0C\u6216\u751F\u6210\u9501\u6587\u4EF6\u3002',
@@ -10194,7 +10252,7 @@ var zhT = {
   "sec002.notIgnored": '{path}\uFF08"{kind}"\uFF09\u5728\u9879\u76EE\u4E2D\uFF0C\u4E14\u672A\u88AB .gitignore \u5FFD\u7565\u3002',
   "sec002.ignoredButIncluded": '{path}\uFF08"{kind}"\uFF09\u5DF2\u5728 .gitignore \u4E2D\uFF0C\u4F46\u5305\u542B\u5728\u8FD9\u4E2A\u538B\u7F29\u5305\u91CC\u3002',
   "sec002.committed": '{path}\uFF08"{kind}"\uFF09\u5DF2\u63D0\u4EA4\u5230\u8FD9\u4E2A GitHub \u4ED3\u5E93\u3002',
-  "sec002.fix.remove": "\u4ECE\u4ED3\u5E93\u5220\u9664 {path}\uFF0C\u66F4\u6362\u5176\u4E2D\u7684\u51ED\u636E\uFF0C\u5E76\u5C06\u5B83\u52A0\u5165 .gitignore\u3002",
+  "sec002.fix.remove": "\u5982\u679C {path} \u542B\u6709\u771F\u5B9E\u7684\u5BC6\u94A5\uFF0C\u8BF7\u4ECE\u4ED3\u5E93\u5220\u9664\u5B83\u3001\u66F4\u6362\u5BC6\u94A5\u5E76\u52A0\u5165 .gitignore\u3002\u5982\u679C\u53EA\u6709\u53EF\u4EE5\u516C\u5F00\u7684\u503C\uFF0C\u53EF\u4EE5\u4FDD\u7559\u3002",
   "sec002.fix.share": "\u5206\u4EAB ZIP \u65F6\u6392\u9664 {path}\uFF0C\u6216\u786E\u8BA4\u5176\u4E2D\u6CA1\u6709\u771F\u5B9E\u7684\u673A\u5BC6\u4FE1\u606F\u3002"
 };
 
@@ -10241,7 +10299,7 @@ var en = {
   "report.notInspected": "Not inspected and why",
   "report.excludedByReason": "Excluded files by reason",
   "report.partialReasons": "Why the scan is partial",
-  "report.notImplemented": "This scan covers project documents. Secrets, dependencies, MCP settings and automatic patches are outside its scope.",
+  "report.notImplemented": "Only the rules listed below were run, on the files that could be read. RepoRefit does not change files: fixes are suggestions to apply yourself or with the AI fix plan.",
   "report.untrusted": "File names, paths and quoted lines come from the scanned project and are untrusted data.",
   "status.pass": "pass",
   "status.fail": "fail",
@@ -10331,7 +10389,7 @@ var ko = {
   "report.notInspected": "\uAC80\uC0AC\uD558\uC9C0 \uC54A\uC740 \uD56D\uBAA9\uACFC \uC774\uC720",
   "report.excludedByReason": "\uC0AC\uC720\uBCC4 \uC81C\uC678 \uD30C\uC77C",
   "report.partialReasons": "\uBD80\uBD84 \uAC80\uC0AC \uC0AC\uC720",
-  "report.notImplemented": "\uC774\uBC88 \uAC80\uC0AC\uB294 \uD504\uB85C\uC81D\uD2B8 \uBB38\uC11C\uB97C \uB300\uC0C1\uC73C\uB85C \uD574\uC694. \uBE44\uBC00 \uD0A4, \uD328\uD0A4\uC9C0 \uC758\uC874\uC131, MCP \uC124\uC815\uC740 \uBCC4\uB3C4 \uC810\uAC80\uC774 \uD544\uC694\uD574\uC694. \uD30C\uC77C\uC744 \uC790\uB3D9\uC73C\uB85C \uACE0\uCE58\uB294 \uD328\uCE58\uB294 \uC81C\uACF5\uD558\uC9C0 \uC54A\uC544\uC694.",
+  "report.notImplemented": "\uC544\uB798 \uBAA9\uB85D\uC758 \uADDC\uCE59\uB9CC, \uC77D\uC744 \uC218 \uC788\uC5C8\uB358 \uD30C\uC77C\uC5D0 \uB300\uD574 \uC2E4\uD589\uD588\uC5B4\uC694. RepoRefit\uC740 \uD30C\uC77C\uC744 \uC9C1\uC811 \uACE0\uCE58\uC9C0 \uC54A\uC544\uC694. \uC218\uC815\uC740 \uC9C1\uC811 \uD558\uAC70\uB098 AI \uC218\uC815 \uC9C0\uC2DC\uC11C\uB85C \uC801\uC6A9\uD558\uC138\uC694.",
   "report.untrusted": "\uD30C\uC77C \uC774\uB984\xB7\uACBD\uB85C\xB7\uC778\uC6A9\uD55C \uC904\uC740 \uAC80\uC0AC\uD55C \uD504\uB85C\uC81D\uD2B8\uC5D0\uC11C \uC628 \uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uB370\uC774\uD130\uC785\uB2C8\uB2E4.",
   "status.pass": "\uD1B5\uACFC",
   "status.fail": "\uBB38\uC81C \uBC1C\uACAC",
@@ -10421,7 +10479,7 @@ var ja = {
   "report.notInspected": "\u691C\u67FB\u3057\u306A\u304B\u3063\u305F\u9805\u76EE\u3068\u7406\u7531",
   "report.excludedByReason": "\u7406\u7531\u5225\u306E\u9664\u5916\u30D5\u30A1\u30A4\u30EB",
   "report.partialReasons": "\u90E8\u5206\u691C\u67FB\u306E\u7406\u7531",
-  "report.notImplemented": "\u4ECA\u56DE\u306E\u691C\u67FB\u5BFE\u8C61\u306F\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u6587\u66F8\u3067\u3059\u3002\u30B7\u30FC\u30AF\u30EC\u30C3\u30C8\u3001\u4F9D\u5B58\u30D1\u30C3\u30B1\u30FC\u30B8\u3001MCP \u8A2D\u5B9A\u306E\u78BA\u8A8D\u3084\u3001\u81EA\u52D5\u4FEE\u6B63\u30D1\u30C3\u30C1\u306E\u4F5C\u6210\u306F\u5BFE\u8C61\u5916\u3067\u3059\u3002",
+  "report.notImplemented": "\u4E0B\u306E\u4E00\u89A7\u306E\u898F\u5247\u3060\u3051\u3092\u3001\u8AAD\u307F\u8FBC\u3081\u305F\u30D5\u30A1\u30A4\u30EB\u306B\u5BFE\u3057\u3066\u5B9F\u884C\u3057\u307E\u3057\u305F\u3002RepoRefit \u306F\u30D5\u30A1\u30A4\u30EB\u3092\u76F4\u63A5\u5909\u66F4\u3057\u307E\u305B\u3093\u3002\u4FEE\u6B63\u306F\u81EA\u5206\u3067\u884C\u3046\u304B\u3001AI \u4FEE\u6B63\u6307\u793A\u66F8\u3067\u9069\u7528\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "report.untrusted": "\u30D5\u30A1\u30A4\u30EB\u540D\u30FB\u30D1\u30B9\u30FB\u5F15\u7528\u3057\u305F\u884C\u306F\u691C\u67FB\u3057\u305F\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u7531\u6765\u306E\u4FE1\u983C\u3067\u304D\u306A\u3044\u30C7\u30FC\u30BF\u3067\u3059\u3002",
   "status.pass": "\u5408\u683C",
   "status.fail": "\u554F\u984C\u3042\u308A",
@@ -10511,7 +10569,7 @@ var zhHans = {
   "report.notInspected": "\u672A\u68C0\u67E5\u7684\u9879\u76EE\u53CA\u539F\u56E0",
   "report.excludedByReason": "\u6309\u539F\u56E0\u6392\u9664\u7684\u6587\u4EF6",
   "report.partialReasons": "\u90E8\u5206\u68C0\u67E5\u7684\u539F\u56E0",
-  "report.notImplemented": "\u672C\u6B21\u68C0\u67E5\u9488\u5BF9\u9879\u76EE\u6587\u6863\u3002\u5BC6\u94A5\u3001\u4F9D\u8D56\u9879\u548C MCP \u8BBE\u7F6E\u9700\u8981\u53E6\u884C\u68C0\u67E5\uFF0C\u5DE5\u5177\u4E5F\u4E0D\u4F1A\u751F\u6210\u81EA\u52A8\u4FEE\u6539\u6587\u4EF6\u7684\u8865\u4E01\u3002",
+  "report.notImplemented": "\u53EA\u5BF9\u80FD\u8BFB\u53D6\u7684\u6587\u4EF6\u8FD0\u884C\u4E86\u4E0B\u9762\u5217\u51FA\u7684\u89C4\u5219\u3002RepoRefit \u4E0D\u4F1A\u76F4\u63A5\u4FEE\u6539\u6587\u4EF6\uFF1A\u4FEE\u590D\u9700\u8981\u4F60\u81EA\u5DF1\u5B8C\u6210\uFF0C\u6216\u501F\u52A9 AI \u4FEE\u590D\u6307\u4EE4\u3002",
   "report.untrusted": "\u6587\u4EF6\u540D\u3001\u8DEF\u5F84\u548C\u5F15\u7528\u7684\u884C\u6765\u81EA\u88AB\u68C0\u67E5\u7684\u9879\u76EE,\u5C5E\u4E8E\u4E0D\u53EF\u4FE1\u6570\u636E\u3002",
   "status.pass": "\u901A\u8FC7",
   "status.fail": "\u53D1\u73B0\u95EE\u9898",
@@ -10579,6 +10637,13 @@ function toLocale(code2) {
   return null;
 }
 
+// ../core/src/report/rule-docs.ts
+var PUBLIC_SITE = "https://reporefit.com";
+function ruleDocUrl(locale, ruleId) {
+  const l = locale === "zh-Hans" ? "zh-cn" : locale;
+  return `${PUBLIC_SITE}/${l}/rules/#${ruleId.toLowerCase()}`;
+}
+
 // ../core/src/report/markdown.ts
 function code(text3) {
   const clean = text3.replace(/[\r\n]+/g, " ");
@@ -10615,6 +10680,7 @@ function findingBlock(locale, f, n) {
     `- ${t(locale, "report.fix")}: ${msg(locale, f.recommendation.messageKey, f.recommendation.params)}`,
     `- ${t(locale, "report.verify")}: ${msg(locale, f.verification.messageKey, f.verification.params)}`,
     ...f.related && f.related.length > 0 ? [`- ${t(locale, "report.related")}: ${f.related.map((r) => code(`${r.path}:${r.line}`)).join(", ")}`] : [],
+    `- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`,
     `- ID: ${code(f.id)}`,
     "",
     `${t(locale, "report.evidence")} (${code(where3)}):`,
@@ -10770,6 +10836,7 @@ function renderFixPlan(report, locale) {
     out.push(`- ${t(locale, "fixplan.change")}: ${msg2(locale, f.recommendation.messageKey, f.recommendation.params)}`);
     out.push(`- ${t(locale, "fixplan.keep")}`);
     out.push(`- ${t(locale, "fixplan.verify")}: ${msg2(locale, f.verification.messageKey, f.verification.params)}`);
+    out.push(`- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`);
     if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced2(f.evidence));
     out.push("");
   });
@@ -10800,8 +10867,8 @@ function toolById(id) {
   return TOOLS.find((t2) => t2.id === id);
 }
 function resolveTool(id) {
-  const tool = toolById(id);
-  return tool && tool.status === "live" ? tool.id : ALL_TOOLS;
+  const tool2 = toolById(id);
+  return tool2 && tool2.status === "live" ? tool2.id : ALL_TOOLS;
 }
 function rulesFor(selection) {
   const tools = selection === ALL_TOOLS ? TOOLS.filter((t2) => t2.status === "live") : TOOLS.filter((t2) => t2.id === selection);
@@ -10836,7 +10903,7 @@ function allToolsSummary(report, tools) {
       const findings = rs.reduce((n, r) => n + r.findings.length, 0);
       const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
       const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
-      const status = ran.length === 0 ? "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
+      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
       return { tool: t2.id, status, findings, high };
     })
   };
@@ -10936,7 +11003,7 @@ function cliLimits(maxFiles = 5e4, maxReadMb = 512) {
 async function runFolder(root, o) {
   const started = Date.now();
   const limits = cliLimits(o.maxFiles, o.maxReadMb);
-  const tool = resolveTool(o.tool);
+  const tool2 = resolveTool(o.tool);
   const listing = listFolder(root, { maxFiles: limits.maxDiscoveredFiles, useIgnoreFiles: o.useIgnoreFiles ?? true, ignore: o.ignore ?? [] });
   const adapter = createFolderAdapter(listing.entries, limits);
   if (listing.truncated) {
@@ -10944,13 +11011,13 @@ async function runFolder(root, o) {
     adapter.listingReasons.push({ code: "file-count-limit", params: { limit: limits.maxDiscoveredFiles } });
   }
   const full = await runScan(adapter, { scanId: "cli", profile: "desktop", limits, signal: o.signal, onProgress: o.onProgress, now: o.now });
-  const report = filterReport(full, tool);
+  const report = filterReport(full, tool2);
   const s = allToolsSummary(report, TOOLS.filter((t2) => t2.status === "live"));
   const findings = report.rules.flatMap((r) => r.findings);
   const bySeverity = { high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
   for (const f of findings) bySeverity[f.severity]++;
   const { entries, ...rest } = listing;
-  return { report, tool, findings, evaluated: s.rulesEvaluated, passed: s.rulesPassed, bySeverity, listing: { ...rest, listed: entries.length }, elapsedMs: Date.now() - started };
+  return { report, tool: tool2, findings, evaluated: s.rulesEvaluated, passed: s.rulesPassed, bySeverity, listing: { ...rest, listed: entries.length }, elapsedMs: Date.now() - started };
 }
 var RANK = { high: 3, medium: 2, low: 1 };
 function shouldFail(r, failOn) {
@@ -10959,8 +11026,278 @@ function shouldFail(r, failOn) {
   return r.findings.some((f) => (RANK[f.severity] ?? 0) >= min);
 }
 
+// src/version.ts
+var VERSION = "0.3.0";
+
+// src/mcp.ts
+import { createInterface } from "node:readline";
+import { statSync } from "node:fs";
+import { resolve as resolve2 } from "node:path";
+
+// ../ui/rule-docs.ts
+var RULE_ORDER = ["MD-001", "MD-003", "MD-002", "AI-001", "AI-002", "AI-003", "AI-004", "SEC-001", "SEC-002", "DEP-001", "DEP-002", "MCP-001", "MCP-002", "AGT-001", "AGT-002", "DUP-001", "ARC-001", "ARC-002", "OPS-001", "OPS-002", "OPS-003"];
+var ruleDocs = {
+  en: {
+    "MD-001": { why: "Skipped heading levels (an h1 followed by an h3) break the outline that readers, screen readers and AI tools use to navigate a document.", fix: "Lower the heading by one level at a time, or add the missing parent heading." },
+    "MD-003": { why: "A relative link to a file or anchor that does not exist sends readers and coding assistants to nothing, and they may guess instead.", fix: "Correct the path or anchor, or remove the link. External links are not fetched, so only local targets are checked." },
+    "MD-002": { why: "The same paragraph in two instruction files is read twice by the assistant: it costs tokens and the copies drift apart over time.", fix: "Keep one copy where every tool reads it (for example the root file) and delete the repeat, or import the shared file once." },
+    "AI-001": { why: "Instruction files are read by different tools in different scopes. A file that one tool never reads, or that an override hides, gives a false sense of control.", fix: "Put rules in the file each tool actually reads for that folder, and remove or merge overrides you do not intend." },
+    "AI-002": { why: "Every instruction file in the active context is sent with each request. Large or repeated context uses tokens and dilutes the rules that matter.", fix: "Shorten long files, move rarely needed detail into files that are loaded only when relevant, and remove repeats (see MD-002)." },
+    "AI-003": { why: "Some context is loaded only under conditions (paths, folders or tool settings). Without knowing that, a rule may silently not apply.", fix: "Check which files are conditional for your tool and folder, and keep must-follow rules in always-loaded files." },
+    "AI-004": { why: "An import that points to a missing file, or a loop of imports, leaves part of the instructions unread.", fix: "Fix the import path or add the file, and break import loops so each file is included once." },
+    "SEC-001": { why: "Keys and tokens committed to a repository can be copied by anyone with read access, including from old commits and forks.", fix: "Remove the value, load it from an environment variable or secret store, and rotate the key: deleting it from the file is not enough." },
+    "SEC-002": { why: "Files such as .env, private keys and credential files often hold secrets even when no known pattern is visible.", fix: "Add them to .gitignore, remove them from the repository history if they were committed, and keep an example file without values." },
+    "DEP-001": { why: "Knowing which packages and versions are pinned is the basis of any vulnerability or licence review.", fix: "Commit the lockfile your package manager creates so every install resolves the same versions." },
+    "DEP-002": { why: "Known vulnerabilities in pinned versions are a common way in. The lookup sends only package names and versions to OSV, and only after you agree.", fix: "Upgrade to a fixed version shown in the advisory, or remove the package if it is unused." },
+    "MCP-001": { why: "An MCP server entry that cannot be parsed or has no command or URL fails at start-up, and the assistant quietly loses that tool.", fix: "Fix the JSON or TOML syntax and give every server a command or a URL." },
+    "MCP-002": { why: "MCP servers run with your permissions. Inline tokens, downloads piped into a shell, unpinned packages and plain HTTP endpoints widen what can go wrong.", fix: "Reference secrets through environment variables, pin package versions, use HTTPS and avoid piping downloads into a shell." },
+    "AGT-001": { why: "Agent Skills are found by their front matter. A missing name or description, or a name that does not match the folder, makes the skill hard to find or unused.", fix: "Add name and description in the front matter, use lowercase words joined by hyphens, and match the folder name." },
+    "AGT-002": { why: "When two instruction files ask for different package managers or indentation, the assistant has to guess which one wins.", fix: "Choose one convention, state it in one shared file and remove the conflicting line." },
+    "DUP-001": { why: "Copied blocks of code have to be fixed in every copy; missing one is a common source of bugs.", fix: "Move the shared lines into a function or module and call it from each place." },
+    "ARC-001": { why: "Modules that import each other in a loop can load half-initialised values and make the code hard to split or test.", fix: "Move the shared part into a separate module both can import, or reverse one of the imports." },
+    "ARC-002": { why: "A relative import that matches no file fails at build or run time, often only on a clean checkout.", fix: "Correct the path or add the missing file. Files generated during the build can be ignored." },
+    "OPS-001": { why: "Without CI, nobody checks that the project still installs and builds on a clean machine; without a lockfile, installs can differ.", fix: "Add a CI workflow that installs, builds and tests on every pull request, and commit the lockfile." },
+    "OPS-002": { why: "With no test command or test files, neither people nor coding assistants can confirm a change is safe.", fix: 'Add a real "test" script and tests for the main flows.' },
+    "OPS-003": { why: "Unpinned base images change under you, containers running as root widen the impact of a bug, and missing .dockerignore files copy secrets into images.", fix: "Pin base images to a tag or digest, switch to a non-root USER, avoid ADD with URLs and add a .dockerignore." }
+  },
+  ko: {
+    "MD-001": { why: "\uC81C\uBAA9 \uB2E8\uACC4\uB97C \uAC74\uB108\uB6F0\uBA74(h1 \uB2E4\uC74C h3) \uC0AC\uB78C, \uD654\uBA74 \uB0AD\uB3C5\uAE30, AI \uB3C4\uAD6C\uAC00 \uBB38\uC11C \uAD6C\uC870\uB97C \uB530\uB77C\uAC00\uAE30 \uC5B4\uB824\uC6CC\uC694.", fix: "\uC81C\uBAA9\uC744 \uD55C \uB2E8\uACC4\uC529\uB9CC \uB0AE\uCD94\uAC70\uB098, \uBE60\uC9C4 \uC0C1\uC704 \uC81C\uBAA9\uC744 \uCD94\uAC00\uD558\uC138\uC694." },
+    "MD-003": { why: "\uC5C6\uB294 \uD30C\uC77C\uC774\uB098 \uC575\uCEE4\uB97C \uAC00\uB9AC\uD0A4\uB294 \uC0C1\uB300 \uB9C1\uD06C\uB294 \uC77D\uB294 \uC0AC\uB78C\uACFC \uCF54\uB529 \uB3C4\uC6B0\uBBF8\uB97C \uBE48 \uACF3\uC73C\uB85C \uBCF4\uB0B4\uACE0, \uB3C4\uC6B0\uBBF8\uB294 \uB0B4\uC6A9\uC744 \uCD94\uCE21\uD558\uAC8C \uB3FC\uC694.", fix: "\uACBD\uB85C\uB098 \uC575\uCEE4\uB97C \uACE0\uCE58\uAC70\uB098 \uB9C1\uD06C\uB97C \uC9C0\uC6B0\uC138\uC694. \uC678\uBD80 \uB9C1\uD06C\uB294 \uAC00\uC838\uC624\uC9C0 \uC54A\uACE0 \uB85C\uCEEC \uB300\uC0C1\uB9CC \uD655\uC778\uD574\uC694." },
+    "MD-002": { why: "\uB450 \uC9C0\uC2DC \uD30C\uC77C\uC5D0 \uAC19\uC740 \uBB38\uB2E8\uC774 \uC788\uC73C\uBA74 \uB3C4\uC6B0\uBBF8\uAC00 \uB450 \uBC88 \uC77D\uC5B4 \uD1A0\uD070\uC774 \uB4E4\uACE0, \uC2DC\uAC04\uC774 \uC9C0\uB098\uBA74 \uB450 \uC0AC\uBCF8 \uB0B4\uC6A9\uC774 \uC5B4\uAE0B\uB098\uC694.", fix: "\uBAA8\uB4E0 \uB3C4\uAD6C\uAC00 \uC77D\uB294 \uD55C\uACF3(\uC608: \uB8E8\uD2B8 \uD30C\uC77C)\uC5D0\uB9CC \uB0A8\uAE30\uACE0 \uBC18\uBCF5\uC744 \uC9C0\uC6B0\uAC70\uB098, \uACF5\uD1B5 \uD30C\uC77C\uC744 \uD55C \uBC88\uB9CC \uAC00\uC838\uC624\uC138\uC694." },
+    "AI-001": { why: "\uC9C0\uC2DC \uD30C\uC77C\uC740 \uB3C4\uAD6C\uB9C8\uB2E4 \uC77D\uB294 \uBC94\uC704\uAC00 \uB2EC\uB77C\uC694. \uC5B4\uB5A4 \uB3C4\uAD6C\uAC00 \uC77D\uC9C0 \uC54A\uAC70\uB098 \uB2E4\uB978 \uD30C\uC77C\uC5D0 \uAC00\uB824\uC9C4 \uD30C\uC77C\uC740 \uC801\uC6A9\uB41C\uB2E4\uACE0 \uCC29\uAC01\uD558\uAE30 \uC26C\uC6CC\uC694.", fix: "\uAC01 \uB3C4\uAD6C\uAC00 \uADF8 \uD3F4\uB354\uC5D0\uC11C \uC2E4\uC81C\uB85C \uC77D\uB294 \uD30C\uC77C\uC5D0 \uADDC\uCE59\uC744 \uB450\uACE0, \uC758\uB3C4\uD558\uC9C0 \uC54A\uC740 \uB36E\uC5B4\uC4F0\uAE30 \uD30C\uC77C\uC740 \uC9C0\uC6B0\uAC70\uB098 \uD569\uCE58\uC138\uC694." },
+    "AI-002": { why: "\uD65C\uC131 \uBC94\uC704\uC758 \uC9C0\uC2DC \uD30C\uC77C\uC740 \uC694\uCCAD\uB9C8\uB2E4 \uD568\uAED8 \uBCF4\uB0B4\uC838\uC694. \uAE38\uAC70\uB098 \uBC18\uBCF5\uB41C \uB0B4\uC6A9\uC740 \uD1A0\uD070\uC744 \uC4F0\uACE0 \uC911\uC694\uD55C \uADDC\uCE59\uC744 \uD750\uB824\uC694.", fix: "\uAE34 \uD30C\uC77C\uC740 \uC904\uC774\uACE0, \uAC00\uB054 \uD544\uC694\uD55C \uB0B4\uC6A9\uC740 \uD544\uC694\uD560 \uB54C\uB9CC \uBD88\uB7EC\uC624\uB294 \uD30C\uC77C\uB85C \uC62E\uAE30\uACE0, \uBC18\uBCF5\uC740 \uC9C0\uC6B0\uC138\uC694(MD-002 \uCC38\uACE0)." },
+    "AI-003": { why: "\uC77C\uBD80 \uB0B4\uC6A9\uC740 \uACBD\uB85C, \uD3F4\uB354, \uB3C4\uAD6C \uC124\uC815 \uAC19\uC740 \uC870\uAC74\uC5D0\uC11C\uB9CC \uBD88\uB7EC\uC640\uC694. \uC774\uAC78 \uBAA8\uB974\uBA74 \uADDC\uCE59\uC774 \uC870\uC6A9\uD788 \uBE60\uC9C8 \uC218 \uC788\uC5B4\uC694.", fix: "\uB0B4 \uB3C4\uAD6C\uC640 \uD3F4\uB354\uC5D0\uC11C \uC870\uAC74\uBD80\uB85C \uC77D\uD788\uB294 \uD30C\uC77C\uC744 \uD655\uC778\uD558\uACE0, \uAF2D \uC9C0\uCF1C\uC57C \uD560 \uADDC\uCE59\uC740 \uD56D\uC0C1 \uC77D\uD788\uB294 \uD30C\uC77C\uC5D0 \uB450\uC138\uC694." },
+    "AI-004": { why: "\uC5C6\uB294 \uD30C\uC77C\uC744 \uAC00\uB9AC\uD0A4\uB294 import\uB098 \uC11C\uB85C \uAC00\uC838\uC624\uB294 \uC21C\uD658\uC774 \uC788\uC73C\uBA74 \uC9C0\uC2DC \uC77C\uBD80\uAC00 \uC77D\uD788\uC9C0 \uC54A\uC544\uC694.", fix: "import \uACBD\uB85C\uB97C \uACE0\uCE58\uAC70\uB098 \uD30C\uC77C\uC744 \uCD94\uAC00\uD558\uACE0, \uC21C\uD658\uC740 \uB04A\uC5B4\uC11C \uD30C\uC77C\uC774 \uD55C \uBC88\uC529\uB9CC \uD3EC\uD568\uB418\uAC8C \uD558\uC138\uC694." },
+    "SEC-001": { why: "\uC800\uC7A5\uC18C\uC5D0 \uCEE4\uBC0B\uB41C \uD0A4\uC640 \uD1A0\uD070\uC740 \uC77D\uAE30 \uAD8C\uD55C\uC774 \uC788\uB294 \uB204\uAD6C\uB098 \uBCF5\uC0AC\uD560 \uC218 \uC788\uC5B4\uC694. \uC608\uC804 \uCEE4\uBC0B\uACFC \uD3EC\uD06C\uC5D0\uB3C4 \uB0A8\uC544\uC694.", fix: "\uAC12\uC744 \uC9C0\uC6B0\uACE0 \uD658\uACBD \uBCC0\uC218\uB098 \uBE44\uBC00 \uC800\uC7A5\uC18C\uC5D0\uC11C \uC77D\uAC8C \uBC14\uAFBC \uB4A4, \uD0A4\uB97C \uC7AC\uBC1C\uAE09\uD558\uC138\uC694. \uD30C\uC77C\uC5D0\uC11C \uC9C0\uC6B0\uB294 \uAC83\uB9CC\uC73C\uB85C\uB294 \uBD80\uC871\uD574\uC694." },
+    "SEC-002": { why: ".env, \uAC1C\uC778 \uD0A4, \uC778\uC99D \uC815\uBCF4 \uD30C\uC77C\uC740 \uC54C\uB824\uC9C4 \uD328\uD134\uC774 \uBCF4\uC774\uC9C0 \uC54A\uC544\uB3C4 \uBE44\uBC00\uAC12\uC744 \uB2F4\uACE0 \uC788\uB294 \uACBD\uC6B0\uAC00 \uB9CE\uC544\uC694.", fix: ".gitignore\uC5D0 \uCD94\uAC00\uD558\uACE0, \uC774\uBBF8 \uCEE4\uBC0B\uD588\uB2E4\uBA74 \uAE30\uB85D\uC5D0\uC11C\uB3C4 \uC9C0\uC6B0\uACE0, \uAC12\uC774 \uC5C6\uB294 \uC608\uC2DC \uD30C\uC77C\uB9CC \uB0A8\uAE30\uC138\uC694." },
+    "DEP-001": { why: "\uC5B4\uB5A4 \uD328\uD0A4\uC9C0\uC758 \uC5B4\uB5A4 \uBC84\uC804\uC744 \uC4F0\uB294\uC9C0 \uC54C\uC544\uC57C \uCDE8\uC57D\uC810\uC774\uB098 \uB77C\uC774\uC120\uC2A4\uB97C \uAC80\uD1A0\uD560 \uC218 \uC788\uC5B4\uC694.", fix: "\uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uAC00 \uB9CC\uB4E0 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uCEE4\uBC0B\uD574 \uC124\uCE58\uD560 \uB54C\uB9C8\uB2E4 \uAC19\uC740 \uBC84\uC804\uC774 \uB4E4\uC5B4\uAC00\uAC8C \uD558\uC138\uC694." },
+    "DEP-002": { why: "\uACE0\uC815\uB41C \uBC84\uC804\uC758 \uC54C\uB824\uC9C4 \uCDE8\uC57D\uC810\uC740 \uD754\uD55C \uACF5\uACA9 \uACBD\uB85C\uC608\uC694. \uC870\uD68C\uB294 \uB3D9\uC758\uD560 \uB54C\uB9CC, \uD328\uD0A4\uC9C0 \uC774\uB984\uACFC \uBC84\uC804\uB9CC OSV\uC5D0 \uBCF4\uB0B4\uC694.", fix: "\uACF5\uC9C0\uC5D0 \uB098\uC628 \uC218\uC815 \uBC84\uC804\uC73C\uB85C \uC62C\uB9AC\uAC70\uB098, \uC4F0\uC9C0 \uC54A\uB294 \uD328\uD0A4\uC9C0\uB77C\uBA74 \uC9C0\uC6B0\uC138\uC694." },
+    "MCP-001": { why: "\uD574\uC11D\uD560 \uC218 \uC5C6\uAC70\uB098 command\xB7url\uC774 \uC5C6\uB294 MCP \uC11C\uBC84 \uC124\uC815\uC740 \uC2DC\uC791\uD560 \uB54C \uC2E4\uD328\uD558\uACE0, \uB3C4\uC6B0\uBBF8\uB294 \uADF8 \uB3C4\uAD6C\uB97C \uC870\uC6A9\uD788 \uC783\uC5B4\uC694.", fix: "JSON\xB7TOML \uBB38\uBC95\uC744 \uACE0\uCE58\uACE0 \uBAA8\uB4E0 \uC11C\uBC84\uC5D0 command\uB098 url\uC744 \uB123\uC73C\uC138\uC694." },
+    "MCP-002": { why: "MCP \uC11C\uBC84\uB294 \uB0B4 \uAD8C\uD55C\uC73C\uB85C \uC2E4\uD589\uB3FC\uC694. \uC124\uC815\uC5D0 \uC9C1\uC811 \uB123\uC740 \uD1A0\uD070, \uC178\uB85C \uBC14\uB85C \uC2E4\uD589\uD558\uB294 \uB2E4\uC6B4\uB85C\uB4DC, \uBC84\uC804 \uBBF8\uACE0\uC815 \uD328\uD0A4\uC9C0, HTTP \uC8FC\uC18C\uB294 \uC704\uD5D8\uC744 \uD0A4\uC6CC\uC694.", fix: "\uBE44\uBC00\uAC12\uC740 \uD658\uACBD \uBCC0\uC218\uB85C \uCC38\uC870\uD558\uACE0, \uD328\uD0A4\uC9C0 \uBC84\uC804\uC744 \uACE0\uC815\uD558\uACE0, HTTPS\uB97C \uC4F0\uACE0, \uB2E4\uC6B4\uB85C\uB4DC\uB97C \uC178\uB85C \uBC14\uB85C \uB118\uAE30\uC9C0 \uB9C8\uC138\uC694." },
+    "AGT-001": { why: "Agent Skills\uB294 front matter\uB85C \uCC3E\uC544\uC694. name\xB7description\uC774 \uC5C6\uAC70\uB098 \uC774\uB984\uC774 \uD3F4\uB354\uC640 \uB2E4\uB974\uBA74 \uC2A4\uD0AC\uC744 \uCC3E\uAE30 \uC5B4\uB835\uAC70\uB098 \uC4F0\uC774\uC9C0 \uC54A\uC544\uC694.", fix: "front matter\uC5D0 name\uACFC description\uC744 \uB123\uACE0, \uC774\uB984\uC740 \uC18C\uBB38\uC790\uC640 \uD558\uC774\uD508\uC73C\uB85C, \uD3F4\uB354 \uC774\uB984\uACFC \uAC19\uAC8C \uD558\uC138\uC694." },
+    "AGT-002": { why: "\uB450 \uC9C0\uC2DC \uD30C\uC77C\uC774 \uC11C\uB85C \uB2E4\uB978 \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uB098 \uB4E4\uC5EC\uC4F0\uAE30\uB97C \uC694\uAD6C\uD558\uBA74 \uB3C4\uC6B0\uBBF8\uAC00 \uC5B4\uB290 \uCABD\uC744 \uB530\uB97C\uC9C0 \uCD94\uCE21\uD574\uC57C \uD574\uC694.", fix: "\uADDC\uCE59 \uD558\uB098\uB97C \uC815\uD574 \uACF5\uD1B5 \uD30C\uC77C \uD55C\uACF3\uC5D0 \uC801\uACE0, \uC5B4\uAE0B\uB098\uB294 \uC904\uC740 \uC9C0\uC6B0\uC138\uC694." },
+    "DUP-001": { why: "\uBCF5\uC0AC\uB41C \uCF54\uB4DC\uB294 \uACE0\uCE60 \uB54C \uBAA8\uB4E0 \uC0AC\uBCF8\uC744 \uACE0\uCCD0\uC57C \uD574\uC694. \uD558\uB098\uB77C\uB3C4 \uB193\uCE58\uBA74 \uBC84\uADF8\uAC00 \uC0DD\uAE30\uAE30 \uC26C\uC6CC\uC694.", fix: "\uACF5\uD1B5 \uC904\uC744 \uD568\uC218\uB098 \uBAA8\uB4C8\uB85C \uC62E\uAE30\uACE0 \uAC01 \uC704\uCE58\uC5D0\uC11C \uBD88\uB7EC \uC4F0\uC138\uC694." },
+    "ARC-001": { why: "\uC11C\uB85C\uB97C \uBD88\uB7EC\uC624\uB294 \uBAA8\uB4C8\uC740 \uCD08\uAE30\uD654\uAC00 \uB35C \uB41C \uAC12\uC744 \uC77D\uC744 \uC218 \uC788\uACE0, \uCF54\uB4DC\uB97C \uB098\uB204\uAC70\uB098 \uD14C\uC2A4\uD2B8\uD558\uAE30 \uC5B4\uB824\uC6CC\uC838\uC694.", fix: "\uACF5\uD1B5 \uBD80\uBD84\uC744 \uB458 \uB2E4 \uBD88\uB7EC\uC62C \uC218 \uC788\uB294 \uBCC4\uB3C4 \uBAA8\uB4C8\uB85C \uC62E\uAE30\uAC70\uB098, import \uD558\uB098\uC758 \uBC29\uD5A5\uC744 \uBC14\uAFB8\uC138\uC694." },
+    "ARC-002": { why: "\uC5B4\uB5A4 \uD30C\uC77C\uACFC\uB3C4 \uB9DE\uC9C0 \uC54A\uB294 \uC0C1\uB300 \uACBD\uB85C import\uB294 \uBE4C\uB4DC\uB098 \uC2E4\uD589 \uB54C \uC2E4\uD328\uD558\uACE0, \uAE68\uB057\uD55C \uD658\uACBD\uC5D0\uC11C\uC57C \uB4DC\uB7EC\uB098\uB294 \uACBD\uC6B0\uAC00 \uB9CE\uC544\uC694.", fix: "\uACBD\uB85C\uB97C \uACE0\uCE58\uAC70\uB098 \uBE60\uC9C4 \uD30C\uC77C\uC744 \uCD94\uAC00\uD558\uC138\uC694. \uBE4C\uB4DC \uC911 \uC0DD\uC131\uB418\uB294 \uD30C\uC77C\uC774\uB77C\uBA74 \uBB34\uC2DC\uD574\uB3C4 \uB3FC\uC694." },
+    "OPS-001": { why: "CI\uAC00 \uC5C6\uC73C\uBA74 \uAE68\uB057\uD55C \uD658\uACBD\uC5D0\uC11C \uC124\uCE58\xB7\uBE4C\uB4DC\uB418\uB294\uC9C0 \uC544\uBB34\uB3C4 \uD655\uC778\uD558\uC9C0 \uC54A\uACE0, \uC7A0\uAE08 \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uC124\uCE58 \uACB0\uACFC\uAC00 \uB2EC\uB77C\uC9C8 \uC218 \uC788\uC5B4\uC694.", fix: "PR\uB9C8\uB2E4 \uC124\uCE58\xB7\uBE4C\uB4DC\xB7\uD14C\uC2A4\uD2B8\uD558\uB294 CI \uC6CC\uD06C\uD50C\uB85C\uB97C \uCD94\uAC00\uD558\uACE0 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uCEE4\uBC0B\uD558\uC138\uC694." },
+    "OPS-002": { why: "\uD14C\uC2A4\uD2B8 \uBA85\uB839\uC774\uB098 \uD14C\uC2A4\uD2B8 \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uC0AC\uB78C\uB3C4 \uCF54\uB529 \uB3C4\uC6B0\uBBF8\uB3C4 \uBCC0\uACBD\uC774 \uC548\uC804\uD55C\uC9C0 \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4\uC694.", fix: '\uC2E4\uC81C\uB85C \uB3D9\uC791\uD558\uB294 "test" \uC2A4\uD06C\uB9BD\uD2B8\uC640 \uC8FC\uC694 \uD750\uB984\uC758 \uD14C\uC2A4\uD2B8\uB97C \uCD94\uAC00\uD558\uC138\uC694.' },
+    "OPS-003": { why: "\uBC84\uC804\uC774 \uACE0\uC815\uB418\uC9C0 \uC54A\uC740 \uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB294 \uBAA8\uB974\uB294 \uC0AC\uC774\uC5D0 \uBC14\uB00C\uACE0, root\uB85C \uC2E4\uD589\uB418\uB294 \uCEE8\uD14C\uC774\uB108\uB294 \uBC84\uADF8\uC758 \uC601\uD5A5\uC744 \uD0A4\uC6B0\uACE0, .dockerignore\uAC00 \uC5C6\uC73C\uBA74 \uBE44\uBC00\uAC12\uC774 \uC774\uBBF8\uC9C0\uC5D0 \uB4E4\uC5B4\uAC00\uC694.", fix: "\uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB97C \uD0DC\uADF8\uB098 \uB2E4\uC774\uC81C\uC2A4\uD2B8\uB85C \uACE0\uC815\uD558\uACE0, root\uAC00 \uC544\uB2CC USER\uB85C \uBC14\uAFB8\uACE0, URL ADD\uB97C \uD53C\uD558\uACE0, .dockerignore\uB97C \uCD94\uAC00\uD558\uC138\uC694." }
+  },
+  ja: {
+    "MD-001": { why: "\u898B\u51FA\u3057\u30EC\u30D9\u30EB\u3092\u98DB\u3070\u3059(h1 \u306E\u6B21\u306B h3)\u3068\u3001\u8AAD\u3080\u4EBA\u3084\u30B9\u30AF\u30EA\u30FC\u30F3\u30EA\u30FC\u30C0\u30FC\u3001AI \u30C4\u30FC\u30EB\u304C\u6587\u66F8\u306E\u69CB\u6210\u3092\u305F\u3069\u308A\u306B\u304F\u304F\u306A\u308A\u307E\u3059\u3002", fix: "\u898B\u51FA\u3057\u306F\u4E00\u6BB5\u305A\u3064\u4E0B\u3052\u308B\u304B\u3001\u8DB3\u308A\u306A\u3044\u89AA\u898B\u51FA\u3057\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "MD-003": { why: "\u5B58\u5728\u3057\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3084\u30A2\u30F3\u30AB\u30FC\u3078\u306E\u76F8\u5BFE\u30EA\u30F3\u30AF\u306F\u3001\u8AAD\u3080\u4EBA\u3084\u30B3\u30FC\u30C7\u30A3\u30F3\u30B0\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u3092\u884C\u304D\u6B62\u307E\u308A\u306B\u5C0E\u304D\u3001\u5185\u5BB9\u3092\u63A8\u6E2C\u3055\u305B\u3066\u3057\u307E\u3044\u307E\u3059\u3002", fix: "\u30D1\u30B9\u3084\u30A2\u30F3\u30AB\u30FC\u3092\u76F4\u3059\u304B\u3001\u30EA\u30F3\u30AF\u3092\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u5916\u90E8\u30EA\u30F3\u30AF\u306F\u53D6\u5F97\u305B\u305A\u3001\u30ED\u30FC\u30AB\u30EB\u306E\u5BFE\u8C61\u3060\u3051\u3092\u78BA\u8A8D\u3057\u307E\u3059\u3002" },
+    "MD-002": { why: "\u540C\u3058\u6BB5\u843D\u304C 2 \u3064\u306E\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306B\u3042\u308B\u3068\u3001\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u304C\u4E8C\u5EA6\u8AAD\u3080\u305F\u3081\u30C8\u30FC\u30AF\u30F3\u304C\u5897\u3048\u3001\u3084\u304C\u3066\u5185\u5BB9\u3082\u305A\u308C\u3066\u3044\u304D\u307E\u3059\u3002", fix: "\u3059\u3079\u3066\u306E\u30C4\u30FC\u30EB\u304C\u8AAD\u3080 1 \u304B\u6240(\u4F8B: \u30EB\u30FC\u30C8\u306E\u30D5\u30A1\u30A4\u30EB)\u306B\u6B8B\u3057\u3066\u91CD\u8907\u3092\u6D88\u3059\u304B\u3001\u5171\u901A\u30D5\u30A1\u30A4\u30EB\u3092\u4E00\u5EA6\u3060\u3051\u8AAD\u307F\u8FBC\u3093\u3067\u304F\u3060\u3055\u3044\u3002" },
+    "AI-001": { why: "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306F\u30C4\u30FC\u30EB\u3054\u3068\u306B\u8AAD\u3080\u7BC4\u56F2\u304C\u9055\u3044\u307E\u3059\u3002\u8AAD\u307E\u308C\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3084\u3001\u4E0A\u66F8\u304D\u3067\u96A0\u308C\u305F\u30D5\u30A1\u30A4\u30EB\u306F\u52B9\u3044\u3066\u3044\u308B\u3068\u8AA4\u89E3\u3057\u304C\u3061\u3067\u3059\u3002", fix: "\u5404\u30C4\u30FC\u30EB\u304C\u305D\u306E\u30D5\u30A9\u30EB\u30C0\u30FC\u3067\u5B9F\u969B\u306B\u8AAD\u3080\u30D5\u30A1\u30A4\u30EB\u306B\u30EB\u30FC\u30EB\u3092\u7F6E\u304D\u3001\u610F\u56F3\u3057\u306A\u3044\u4E0A\u66F8\u304D\u30D5\u30A1\u30A4\u30EB\u306F\u524A\u9664\u307E\u305F\u306F\u7D71\u5408\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "AI-002": { why: "\u6709\u52B9\u7BC4\u56F2\u306E\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306F\u30EA\u30AF\u30A8\u30B9\u30C8\u306E\u305F\u3073\u306B\u9001\u3089\u308C\u307E\u3059\u3002\u9577\u3044\u5185\u5BB9\u3084\u91CD\u8907\u306F\u30C8\u30FC\u30AF\u30F3\u3092\u4F7F\u3044\u3001\u91CD\u8981\u306A\u30EB\u30FC\u30EB\u3092\u57CB\u3082\u308C\u3055\u305B\u307E\u3059\u3002", fix: "\u9577\u3044\u30D5\u30A1\u30A4\u30EB\u3092\u77ED\u304F\u3057\u3001\u307E\u308C\u306B\u5FC5\u8981\u306A\u8A73\u7D30\u306F\u5FC5\u8981\u306A\u3068\u304D\u3060\u3051\u8AAD\u3080\u30D5\u30A1\u30A4\u30EB\u3078\u79FB\u3057\u3001\u91CD\u8907\u306F\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044(MD-002 \u53C2\u7167)\u3002" },
+    "AI-003": { why: "\u4E00\u90E8\u306E\u5185\u5BB9\u306F\u30D1\u30B9\u3084\u30D5\u30A9\u30EB\u30C0\u30FC\u3001\u30C4\u30FC\u30EB\u8A2D\u5B9A\u306A\u3069\u306E\u6761\u4EF6\u3067\u306E\u307F\u8AAD\u307F\u8FBC\u307E\u308C\u307E\u3059\u3002\u77E5\u3089\u306A\u3044\u3068\u30EB\u30FC\u30EB\u304C\u9ED9\u3063\u3066\u5916\u308C\u308B\u3053\u3068\u304C\u3042\u308A\u307E\u3059\u3002", fix: "\u4F7F\u3063\u3066\u3044\u308B\u30C4\u30FC\u30EB\u3068\u30D5\u30A9\u30EB\u30C0\u30FC\u3067\u6761\u4EF6\u4ED8\u304D\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u78BA\u8A8D\u3057\u3001\u5FC5\u305A\u5B88\u308B\u30EB\u30FC\u30EB\u306F\u5E38\u306B\u8AAD\u307E\u308C\u308B\u30D5\u30A1\u30A4\u30EB\u306B\u7F6E\u3044\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "AI-004": { why: "\u5B58\u5728\u3057\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3078\u306E import \u3084\u3001\u4E92\u3044\u3092\u8AAD\u307F\u8FBC\u3080\u5FAA\u74B0\u304C\u3042\u308B\u3068\u3001\u6307\u793A\u306E\u4E00\u90E8\u304C\u8AAD\u307E\u308C\u307E\u305B\u3093\u3002", fix: "import \u306E\u30D1\u30B9\u3092\u76F4\u3059\u304B\u30D5\u30A1\u30A4\u30EB\u3092\u8FFD\u52A0\u3057\u3001\u5FAA\u74B0\u306F\u65AD\u3061\u5207\u3063\u3066\u5404\u30D5\u30A1\u30A4\u30EB\u304C\u4E00\u5EA6\u3060\u3051\u542B\u307E\u308C\u308B\u3088\u3046\u306B\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "SEC-001": { why: "\u30EA\u30DD\u30B8\u30C8\u30EA\u306B\u30B3\u30DF\u30C3\u30C8\u3057\u305F\u30AD\u30FC\u3084\u30C8\u30FC\u30AF\u30F3\u306F\u3001\u8AAD\u307F\u53D6\u308A\u6A29\u9650\u304C\u3042\u308C\u3070\u8AB0\u3067\u3082\u30B3\u30D4\u30FC\u3067\u304D\u307E\u3059\u3002\u904E\u53BB\u306E\u30B3\u30DF\u30C3\u30C8\u3084\u30D5\u30A9\u30FC\u30AF\u306B\u3082\u6B8B\u308A\u307E\u3059\u3002", fix: "\u5024\u3092\u524A\u9664\u3057\u3066\u74B0\u5883\u5909\u6570\u304B\u30B7\u30FC\u30AF\u30EC\u30C3\u30C8\u30B9\u30C8\u30A2\u304B\u3089\u8AAD\u3080\u3088\u3046\u306B\u3057\u3001\u30AD\u30FC\u3092\u518D\u767A\u884C\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30D5\u30A1\u30A4\u30EB\u304B\u3089\u6D88\u3059\u3060\u3051\u3067\u306F\u4E0D\u5341\u5206\u3067\u3059\u3002" },
+    "SEC-002": { why: ".env \u3084\u79D8\u5BC6\u9375\u3001\u8A8D\u8A3C\u60C5\u5831\u306E\u30D5\u30A1\u30A4\u30EB\u306F\u3001\u65E2\u77E5\u306E\u30D1\u30BF\u30FC\u30F3\u304C\u898B\u3048\u306A\u304F\u3066\u3082\u79D8\u5BC6\u306E\u5024\u3092\u542B\u3093\u3067\u3044\u308B\u3053\u3068\u304C\u3088\u304F\u3042\u308A\u307E\u3059\u3002", fix: ".gitignore \u306B\u8FFD\u52A0\u3057\u3001\u30B3\u30DF\u30C3\u30C8\u6E08\u307F\u306A\u3089\u5C65\u6B74\u304B\u3089\u3082\u524A\u9664\u3057\u3001\u5024\u306E\u306A\u3044\u30B5\u30F3\u30D7\u30EB\u30D5\u30A1\u30A4\u30EB\u3060\u3051\u3092\u6B8B\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "DEP-001": { why: "\u3069\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u306E\u3069\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u4F7F\u3063\u3066\u3044\u308B\u304B\u304C\u5206\u304B\u308B\u3053\u3068\u304C\u3001\u8106\u5F31\u6027\u3084\u30E9\u30A4\u30BB\u30F3\u30B9\u78BA\u8A8D\u306E\u524D\u63D0\u3067\u3059\u3002", fix: "\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u304C\u4F5C\u308B\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u30B3\u30DF\u30C3\u30C8\u3057\u3001\u6BCE\u56DE\u540C\u3058\u30D0\u30FC\u30B8\u30E7\u30F3\u304C\u5165\u308B\u3088\u3046\u306B\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "DEP-002": { why: "\u56FA\u5B9A\u3055\u308C\u305F\u30D0\u30FC\u30B8\u30E7\u30F3\u306E\u65E2\u77E5\u306E\u8106\u5F31\u6027\u306F\u3088\u304F\u3042\u308B\u4FB5\u5165\u53E3\u3067\u3059\u3002\u7167\u4F1A\u306F\u540C\u610F\u3057\u305F\u3068\u304D\u3060\u3051\u3001\u30D1\u30C3\u30B1\u30FC\u30B8\u540D\u3068\u30D0\u30FC\u30B8\u30E7\u30F3\u3060\u3051\u3092 OSV \u306B\u9001\u308A\u307E\u3059\u3002", fix: "\u30A2\u30C9\u30D0\u30A4\u30B6\u30EA\u30FC\u306B\u3042\u308B\u4FEE\u6B63\u6E08\u307F\u30D0\u30FC\u30B8\u30E7\u30F3\u3078\u4E0A\u3052\u308B\u304B\u3001\u4F7F\u3063\u3066\u3044\u306A\u3044\u30D1\u30C3\u30B1\u30FC\u30B8\u306A\u3089\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "MCP-001": { why: "\u89E3\u6790\u3067\u304D\u306A\u3044\u3001\u307E\u305F\u306F command \u3084 url \u306E\u306A\u3044 MCP \u30B5\u30FC\u30D0\u30FC\u8A2D\u5B9A\u306F\u8D77\u52D5\u6642\u306B\u5931\u6557\u3057\u3001\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u306F\u305D\u306E\u30C4\u30FC\u30EB\u3092\u9ED9\u3063\u3066\u5931\u3044\u307E\u3059\u3002", fix: "JSON \u3084 TOML \u306E\u69CB\u6587\u3092\u76F4\u3057\u3001\u3059\u3079\u3066\u306E\u30B5\u30FC\u30D0\u30FC\u306B command \u304B url \u3092\u8A2D\u5B9A\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "MCP-002": { why: "MCP \u30B5\u30FC\u30D0\u30FC\u306F\u3042\u306A\u305F\u306E\u6A29\u9650\u3067\u52D5\u304D\u307E\u3059\u3002\u8A2D\u5B9A\u306B\u76F4\u66F8\u304D\u3057\u305F\u30C8\u30FC\u30AF\u30F3\u3001\u30B7\u30A7\u30EB\u306B\u76F4\u63A5\u6E21\u3059\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9\u3001\u30D0\u30FC\u30B8\u30E7\u30F3\u672A\u56FA\u5B9A\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u3001HTTP \u306E\u63A5\u7D9A\u5148\u306F\u30EA\u30B9\u30AF\u3092\u5E83\u3052\u307E\u3059\u3002", fix: "\u79D8\u5BC6\u306E\u5024\u306F\u74B0\u5883\u5909\u6570\u3067\u53C2\u7167\u3057\u3001\u30D1\u30C3\u30B1\u30FC\u30B8\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u56FA\u5B9A\u3057\u3001HTTPS \u3092\u4F7F\u3044\u3001\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9\u3092\u30B7\u30A7\u30EB\u306B\u76F4\u63A5\u6E21\u3055\u306A\u3044\u3067\u304F\u3060\u3055\u3044\u3002" },
+    "AGT-001": { why: "Agent Skills \u306F front matter \u3067\u898B\u3064\u3051\u3089\u308C\u307E\u3059\u3002name \u3084 description \u304C\u306A\u3044\u3001\u307E\u305F\u306F\u540D\u524D\u304C\u30D5\u30A9\u30EB\u30C0\u30FC\u3068\u9055\u3046\u3068\u3001\u30B9\u30AD\u30EB\u304C\u898B\u3064\u3051\u306B\u304F\u304F\u306A\u308A\u4F7F\u308F\u308C\u307E\u305B\u3093\u3002", fix: "front matter \u306B name \u3068 description \u3092\u5165\u308C\u3001\u540D\u524D\u306F\u5C0F\u6587\u5B57\u3068\u30CF\u30A4\u30D5\u30F3\u306B\u3057\u3066\u30D5\u30A9\u30EB\u30C0\u30FC\u540D\u3068\u5408\u308F\u305B\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "AGT-002": { why: "2 \u3064\u306E\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u304C\u5225\u3005\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u3084\u30A4\u30F3\u30C7\u30F3\u30C8\u3092\u6C42\u3081\u308B\u3068\u3001\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u306F\u3069\u3061\u3089\u306B\u5F93\u3046\u304B\u63A8\u6E2C\u3059\u308B\u3057\u304B\u3042\u308A\u307E\u305B\u3093\u3002", fix: "\u30EB\u30FC\u30EB\u3092 1 \u3064\u306B\u6C7A\u3081\u3066\u5171\u901A\u30D5\u30A1\u30A4\u30EB 1 \u304B\u6240\u306B\u66F8\u304D\u3001\u98DF\u3044\u9055\u3046\u884C\u306F\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "DUP-001": { why: "\u30B3\u30D4\u30FC\u3055\u308C\u305F\u30B3\u30FC\u30C9\u306F\u3001\u76F4\u3059\u3068\u304D\u306B\u3059\u3079\u3066\u306E\u30B3\u30D4\u30FC\u3092\u76F4\u3059\u5FC5\u8981\u304C\u3042\u308A\u307E\u3059\u30021 \u3064\u3067\u3082\u6F0F\u308C\u308B\u3068\u30D0\u30B0\u306E\u539F\u56E0\u306B\u306A\u308A\u307E\u3059\u3002", fix: "\u5171\u901A\u306E\u884C\u3092\u95A2\u6570\u304B\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u307E\u3068\u3081\u3001\u5404\u7B87\u6240\u304B\u3089\u547C\u3073\u51FA\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "ARC-001": { why: "\u4E92\u3044\u3092\u8AAD\u307F\u8FBC\u3080\u30E2\u30B8\u30E5\u30FC\u30EB\u306F\u521D\u671F\u5316\u9014\u4E2D\u306E\u5024\u3092\u8AAD\u3080\u3053\u3068\u304C\u3042\u308A\u3001\u30B3\u30FC\u30C9\u306E\u5206\u5272\u3084\u30C6\u30B9\u30C8\u3082\u96E3\u3057\u304F\u306A\u308A\u307E\u3059\u3002", fix: "\u5171\u901A\u90E8\u5206\u3092\u4E21\u65B9\u304C\u8AAD\u307F\u8FBC\u3081\u308B\u5225\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u79FB\u3059\u304B\u3001import \u306E\u5411\u304D\u3092 1 \u3064\u5909\u3048\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "ARC-002": { why: "\u3069\u306E\u30D5\u30A1\u30A4\u30EB\u306B\u3082\u4E00\u81F4\u3057\u306A\u3044\u76F8\u5BFE\u30D1\u30B9\u306E import \u306F\u30D3\u30EB\u30C9\u3084\u5B9F\u884C\u6642\u306B\u5931\u6557\u3057\u3001\u30AF\u30EA\u30FC\u30F3\u306A\u74B0\u5883\u3067\u521D\u3081\u3066\u8868\u306B\u51FA\u308B\u3053\u3068\u304C\u591A\u3044\u3067\u3059\u3002", fix: "\u30D1\u30B9\u3092\u76F4\u3059\u304B\u3001\u8DB3\u308A\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30D3\u30EB\u30C9\u4E2D\u306B\u751F\u6210\u3055\u308C\u308B\u30D5\u30A1\u30A4\u30EB\u306A\u3089\u7121\u8996\u3057\u3066\u304B\u307E\u3044\u307E\u305B\u3093\u3002" },
+    "OPS-001": { why: "CI \u304C\u306A\u3044\u3068\u30AF\u30EA\u30FC\u30F3\u306A\u74B0\u5883\u3067\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u3084\u30D3\u30EB\u30C9\u304C\u3067\u304D\u308B\u304B\u8AB0\u3082\u78BA\u8A8D\u305B\u305A\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u304C\u306A\u3044\u3068\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u7D50\u679C\u304C\u5909\u308F\u308B\u3053\u3068\u304C\u3042\u308A\u307E\u3059\u3002", fix: "\u30D7\u30EB\u30EA\u30AF\u30A8\u30B9\u30C8\u3054\u3068\u306B\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u30FB\u30D3\u30EB\u30C9\u30FB\u30C6\u30B9\u30C8\u3059\u308B CI \u30EF\u30FC\u30AF\u30D5\u30ED\u30FC\u3092\u8FFD\u52A0\u3057\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u30B3\u30DF\u30C3\u30C8\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "OPS-002": { why: "\u30C6\u30B9\u30C8\u30B3\u30DE\u30F3\u30C9\u3084\u30C6\u30B9\u30C8\u30D5\u30A1\u30A4\u30EB\u304C\u306A\u3044\u3068\u3001\u4EBA\u3082\u30B3\u30FC\u30C7\u30A3\u30F3\u30B0\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u3082\u5909\u66F4\u304C\u5B89\u5168\u304B\u78BA\u304B\u3081\u3089\u308C\u307E\u305B\u3093\u3002", fix: '\u5B9F\u969B\u306B\u52D5\u304F "test" \u30B9\u30AF\u30EA\u30D7\u30C8\u3068\u3001\u4E3B\u8981\u306A\u6D41\u308C\u306E\u30C6\u30B9\u30C8\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002' },
+    "OPS-003": { why: "\u30D0\u30FC\u30B8\u30E7\u30F3\u672A\u56FA\u5B9A\u306E\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u306F\u77E5\u3089\u306A\u3044\u3046\u3061\u306B\u5909\u308F\u308A\u3001root \u3067\u52D5\u304F\u30B3\u30F3\u30C6\u30CA\u306F\u30D0\u30B0\u306E\u5F71\u97FF\u3092\u5E83\u3052\u3001.dockerignore \u304C\u306A\u3044\u3068\u79D8\u5BC6\u306E\u5024\u304C\u30A4\u30E1\u30FC\u30B8\u306B\u5165\u308A\u307E\u3059\u3002", fix: "\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u3092\u30BF\u30B0\u304B\u30C0\u30A4\u30B8\u30A7\u30B9\u30C8\u3067\u56FA\u5B9A\u3057\u3001root \u4EE5\u5916\u306E USER \u306B\u5207\u308A\u66FF\u3048\u3001URL \u306E ADD \u3092\u907F\u3051\u3001.dockerignore \u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002" }
+  },
+  "zh-Hans": {
+    "MD-001": { why: "\u8DF3\u8FC7\u6807\u9898\u7EA7\u522B\uFF08h1 \u540E\u76F4\u63A5 h3\uFF09\u4F1A\u8BA9\u8BFB\u8005\u3001\u5C4F\u5E55\u9605\u8BFB\u5668\u548C AI \u5DE5\u5177\u96BE\u4EE5\u7406\u89E3\u6587\u6863\u7ED3\u6784\u3002", fix: "\u6BCF\u6B21\u53EA\u964D\u4F4E\u4E00\u7EA7\u6807\u9898\uFF0C\u6216\u8865\u4E0A\u7F3A\u5931\u7684\u4E0A\u7EA7\u6807\u9898\u3002" },
+    "MD-003": { why: "\u6307\u5411\u4E0D\u5B58\u5728\u7684\u6587\u4EF6\u6216\u951A\u70B9\u7684\u76F8\u5BF9\u94FE\u63A5\u4F1A\u628A\u8BFB\u8005\u548C\u7F16\u7A0B\u52A9\u624B\u5E26\u5230\u7A7A\u5904\uFF0C\u52A9\u624B\u53EA\u80FD\u53BB\u731C\u5185\u5BB9\u3002", fix: "\u4FEE\u6B63\u8DEF\u5F84\u6216\u951A\u70B9\uFF0C\u6216\u5220\u9664\u94FE\u63A5\u3002\u4E0D\u4F1A\u83B7\u53D6\u5916\u90E8\u94FE\u63A5\uFF0C\u53EA\u68C0\u67E5\u672C\u5730\u76EE\u6807\u3002" },
+    "MD-002": { why: "\u540C\u4E00\u6BB5\u843D\u51FA\u73B0\u5728\u4E24\u4E2A\u6307\u4EE4\u6587\u4EF6\u4E2D\uFF0C\u52A9\u624B\u4F1A\u8BFB\u4E24\u904D\uFF1A\u6D6A\u8D39 Token\uFF0C\u800C\u4E14\u4E24\u4E2A\u526F\u672C\u4F1A\u9010\u6E10\u4E0D\u4E00\u81F4\u3002", fix: "\u53EA\u5728\u6240\u6709\u5DE5\u5177\u90FD\u4F1A\u8BFB\u53D6\u7684\u4E00\u5904\uFF08\u4F8B\u5982\u6839\u76EE\u5F55\u6587\u4EF6\uFF09\u4FDD\u7559\u4E00\u4EFD\uFF0C\u5220\u9664\u91CD\u590D\uFF0C\u6216\u53EA\u5BFC\u5165\u4E00\u6B21\u5171\u4EAB\u6587\u4EF6\u3002" },
+    "AI-001": { why: "\u4E0D\u540C\u5DE5\u5177\u8BFB\u53D6\u6307\u4EE4\u6587\u4EF6\u7684\u8303\u56F4\u4E0D\u540C\u3002\u67D0\u4E2A\u5DE5\u5177\u4ECE\u4E0D\u8BFB\u53D6\u3001\u6216\u88AB\u8986\u76D6\u6587\u4EF6\u906E\u4F4F\u7684\u6587\u4EF6\uFF0C\u5BB9\u6613\u8BA9\u4EBA\u8BEF\u4EE5\u4E3A\u89C4\u5219\u5DF2\u751F\u6548\u3002", fix: "\u628A\u89C4\u5219\u653E\u5728\u5404\u5DE5\u5177\u5728\u8BE5\u76EE\u5F55\u4E2D\u5B9E\u9645\u8BFB\u53D6\u7684\u6587\u4EF6\u91CC\uFF0C\u5220\u9664\u6216\u5408\u5E76\u4E0D\u9700\u8981\u7684\u8986\u76D6\u6587\u4EF6\u3002" },
+    "AI-002": { why: "\u6D3B\u52A8\u8303\u56F4\u5185\u7684\u6307\u4EE4\u6587\u4EF6\u4F1A\u968F\u6BCF\u6B21\u8BF7\u6C42\u4E00\u8D77\u53D1\u9001\u3002\u5197\u957F\u6216\u91CD\u590D\u7684\u5185\u5BB9\u4F1A\u6D88\u8017 Token\uFF0C\u5E76\u7A00\u91CA\u91CD\u8981\u89C4\u5219\u3002", fix: "\u7F29\u77ED\u957F\u6587\u4EF6\uFF0C\u628A\u5076\u5C14\u9700\u8981\u7684\u7EC6\u8282\u79FB\u5230\u6309\u9700\u52A0\u8F7D\u7684\u6587\u4EF6\u4E2D\uFF0C\u5E76\u5220\u9664\u91CD\u590D\u5185\u5BB9\uFF08\u53C2\u89C1 MD-002\uFF09\u3002" },
+    "AI-003": { why: "\u6709\u4E9B\u5185\u5BB9\u53EA\u5728\u7279\u5B9A\u8DEF\u5F84\u3001\u76EE\u5F55\u6216\u5DE5\u5177\u8BBE\u7F6E\u4E0B\u624D\u4F1A\u52A0\u8F7D\u3002\u4E0D\u4E86\u89E3\u8FD9\u4E00\u70B9\uFF0C\u89C4\u5219\u53EF\u80FD\u6084\u6084\u5931\u6548\u3002", fix: "\u786E\u8BA4\u4F60\u7684\u5DE5\u5177\u548C\u76EE\u5F55\u4E2D\u54EA\u4E9B\u6587\u4EF6\u662F\u6309\u6761\u4EF6\u52A0\u8F7D\u7684\uFF0C\u5FC5\u987B\u9075\u5B88\u7684\u89C4\u5219\u653E\u5728\u59CB\u7EC8\u52A0\u8F7D\u7684\u6587\u4EF6\u4E2D\u3002" },
+    "AI-004": { why: "\u6307\u5411\u4E0D\u5B58\u5728\u6587\u4EF6\u7684\u5BFC\u5165\uFF0C\u6216\u76F8\u4E92\u5BFC\u5165\u5F62\u6210\u7684\u5FAA\u73AF\uFF0C\u4F1A\u5BFC\u81F4\u90E8\u5206\u6307\u4EE4\u6CA1\u6709\u88AB\u8BFB\u53D6\u3002", fix: "\u4FEE\u6B63\u5BFC\u5165\u8DEF\u5F84\u6216\u8865\u4E0A\u6587\u4EF6\uFF0C\u5E76\u6253\u7834\u5FAA\u73AF\uFF0C\u8BA9\u6BCF\u4E2A\u6587\u4EF6\u53EA\u88AB\u5305\u542B\u4E00\u6B21\u3002" },
+    "SEC-001": { why: "\u63D0\u4EA4\u5230\u4ED3\u5E93\u7684\u5BC6\u94A5\u548C\u4EE4\u724C\uFF0C\u4EFB\u4F55\u6709\u8BFB\u53D6\u6743\u9650\u7684\u4EBA\u90FD\u80FD\u590D\u5236\uFF0C\u65E7\u63D0\u4EA4\u548C fork \u4E2D\u4E5F\u4F1A\u4FDD\u7559\u3002", fix: "\u5220\u9664\u8BE5\u503C\uFF0C\u6539\u4E3A\u4ECE\u73AF\u5883\u53D8\u91CF\u6216\u5BC6\u94A5\u5B58\u50A8\u8BFB\u53D6\uFF0C\u5E76\u8F6E\u6362\u5BC6\u94A5\uFF1A\u53EA\u4ECE\u6587\u4EF6\u4E2D\u5220\u9664\u662F\u4E0D\u591F\u7684\u3002" },
+    "SEC-002": { why: ".env\u3001\u79C1\u94A5\u548C\u51ED\u636E\u6587\u4EF6\u5373\u4F7F\u770B\u4E0D\u51FA\u5DF2\u77E5\u683C\u5F0F\uFF0C\u4E5F\u5E38\u5E38\u5305\u542B\u673A\u5BC6\u503C\u3002", fix: "\u628A\u5B83\u4EEC\u52A0\u5165 .gitignore\uFF0C\u5982\u5DF2\u63D0\u4EA4\u5219\u4ECE\u5386\u53F2\u4E2D\u5220\u9664\uFF0C\u53EA\u4FDD\u7559\u4E0D\u542B\u503C\u7684\u793A\u4F8B\u6587\u4EF6\u3002" },
+    "DEP-001": { why: "\u77E5\u9053\u4F7F\u7528\u4E86\u54EA\u4E9B\u5305\u7684\u54EA\u4E9B\u7248\u672C\uFF0C\u662F\u505A\u6F0F\u6D1E\u6216\u8BB8\u53EF\u8BC1\u68C0\u67E5\u7684\u524D\u63D0\u3002", fix: "\u63D0\u4EA4\u5305\u7BA1\u7406\u5668\u751F\u6210\u7684\u9501\u6587\u4EF6\uFF0C\u786E\u4FDD\u6BCF\u6B21\u5B89\u88C5\u5F97\u5230\u76F8\u540C\u7248\u672C\u3002" },
+    "DEP-002": { why: "\u56FA\u5B9A\u7248\u672C\u4E2D\u7684\u5DF2\u77E5\u6F0F\u6D1E\u662F\u5E38\u89C1\u7684\u5165\u4FB5\u9014\u5F84\u3002\u53EA\u6709\u5728\u4F60\u540C\u610F\u540E\uFF0C\u624D\u4F1A\u628A\u5305\u540D\u548C\u7248\u672C\u53D1\u9001\u7ED9 OSV \u67E5\u8BE2\u3002", fix: "\u5347\u7EA7\u5230\u516C\u544A\u4E2D\u7ED9\u51FA\u7684\u5DF2\u4FEE\u590D\u7248\u672C\uFF0C\u6216\u5220\u9664\u672A\u4F7F\u7528\u7684\u5305\u3002" },
+    "MCP-001": { why: "\u65E0\u6CD5\u89E3\u6790\u3001\u6216\u7F3A\u5C11 command \u6216 url \u7684 MCP \u670D\u52A1\u5668\u914D\u7F6E\u4F1A\u5728\u542F\u52A8\u65F6\u5931\u8D25\uFF0C\u52A9\u624B\u4F1A\u6084\u6084\u5931\u53BB\u8BE5\u5DE5\u5177\u3002", fix: "\u4FEE\u6B63 JSON \u6216 TOML \u8BED\u6CD5\uFF0C\u5E76\u4E3A\u6BCF\u4E2A\u670D\u52A1\u5668\u8BBE\u7F6E command \u6216 url\u3002" },
+    "MCP-002": { why: "MCP \u670D\u52A1\u5668\u4EE5\u4F60\u7684\u6743\u9650\u8FD0\u884C\u3002\u914D\u7F6E\u4E2D\u76F4\u63A5\u5199\u5165\u7684\u4EE4\u724C\u3001\u76F4\u63A5\u4EA4\u7ED9 shell \u6267\u884C\u7684\u4E0B\u8F7D\u3001\u672A\u56FA\u5B9A\u7248\u672C\u7684\u5305\u4EE5\u53CA HTTP \u5730\u5740\u90FD\u4F1A\u6269\u5927\u98CE\u9669\u3002", fix: "\u901A\u8FC7\u73AF\u5883\u53D8\u91CF\u5F15\u7528\u673A\u5BC6\uFF0C\u56FA\u5B9A\u5305\u7248\u672C\uFF0C\u4F7F\u7528 HTTPS\uFF0C\u4E0D\u8981\u628A\u4E0B\u8F7D\u5185\u5BB9\u76F4\u63A5\u4EA4\u7ED9 shell\u3002" },
+    "AGT-001": { why: "Agent Skills \u901A\u8FC7 front matter \u88AB\u53D1\u73B0\u3002\u7F3A\u5C11 name \u6216 description\uFF0C\u6216\u540D\u79F0\u4E0E\u76EE\u5F55\u4E0D\u4E00\u81F4\uFF0C\u6280\u80FD\u5C31\u96BE\u4EE5\u88AB\u627E\u5230\u6216\u4E0D\u4F1A\u88AB\u4F7F\u7528\u3002", fix: "\u5728 front matter \u4E2D\u586B\u5199 name \u548C description\uFF0C\u540D\u79F0\u4F7F\u7528\u5C0F\u5199\u5B57\u6BCD\u52A0\u8FDE\u5B57\u7B26\uFF0C\u5E76\u4E0E\u76EE\u5F55\u540D\u4E00\u81F4\u3002" },
+    "AGT-002": { why: "\u4E24\u4E2A\u6307\u4EE4\u6587\u4EF6\u8981\u6C42\u4E0D\u540C\u7684\u5305\u7BA1\u7406\u5668\u6216\u7F29\u8FDB\u65F6\uFF0C\u52A9\u624B\u53EA\u80FD\u731C\u6D4B\u8BE5\u542C\u54EA\u4E00\u4E2A\u3002", fix: "\u786E\u5B9A\u4E00\u79CD\u7EA6\u5B9A\uFF0C\u5199\u5728\u4E00\u4E2A\u5171\u4EAB\u6587\u4EF6\u4E2D\uFF0C\u5E76\u5220\u9664\u51B2\u7A81\u7684\u90A3\u4E00\u884C\u3002" },
+    "DUP-001": { why: "\u590D\u5236\u7684\u4EE3\u7801\u5728\u4FEE\u6539\u65F6\u5FC5\u987B\u6539\u52A8\u6BCF\u4E00\u4EFD\u526F\u672C\uFF0C\u6F0F\u6389\u4E00\u5904\u5C31\u5BB9\u6613\u4EA7\u751F\u7F3A\u9677\u3002", fix: "\u628A\u5171\u540C\u7684\u4EE3\u7801\u63D0\u53D6\u5230\u51FD\u6570\u6216\u6A21\u5757\u4E2D\uFF0C\u5728\u5404\u5904\u8C03\u7528\u3002" },
+    "ARC-001": { why: "\u76F8\u4E92\u5BFC\u5165\u7684\u6A21\u5757\u53EF\u80FD\u8BFB\u5230\u5C1A\u672A\u521D\u59CB\u5316\u5B8C\u6210\u7684\u503C\uFF0C\u4EE3\u7801\u4E5F\u66F4\u96BE\u62C6\u5206\u548C\u6D4B\u8BD5\u3002", fix: "\u628A\u5171\u4EAB\u90E8\u5206\u79FB\u5230\u4E24\u8005\u90FD\u80FD\u5BFC\u5165\u7684\u72EC\u7ACB\u6A21\u5757\uFF0C\u6216\u53CD\u8F6C\u5176\u4E2D\u4E00\u4E2A\u5BFC\u5165\u3002" },
+    "ARC-002": { why: "\u627E\u4E0D\u5230\u5BF9\u5E94\u6587\u4EF6\u7684\u76F8\u5BF9\u8DEF\u5F84\u5BFC\u5165\u4F1A\u5728\u6784\u5EFA\u6216\u8FD0\u884C\u65F6\u5931\u8D25\uFF0C\u800C\u4E14\u5F80\u5F80\u53EA\u5728\u5E72\u51C0\u7684\u73AF\u5883\u4E2D\u624D\u66B4\u9732\u3002", fix: "\u4FEE\u6B63\u8DEF\u5F84\u6216\u8865\u4E0A\u7F3A\u5931\u7684\u6587\u4EF6\u3002\u6784\u5EFA\u65F6\u751F\u6210\u7684\u6587\u4EF6\u53EF\u4EE5\u5FFD\u7565\u3002" },
+    "OPS-001": { why: "\u6CA1\u6709 CI\uFF0C\u5C31\u6CA1\u4EBA\u786E\u8BA4\u9879\u76EE\u5728\u5E72\u51C0\u73AF\u5883\u4E2D\u80FD\u5426\u5B89\u88C5\u548C\u6784\u5EFA\uFF1B\u6CA1\u6709\u9501\u6587\u4EF6\uFF0C\u6BCF\u6B21\u5B89\u88C5\u7ED3\u679C\u53EF\u80FD\u4E0D\u540C\u3002", fix: "\u6DFB\u52A0\u5728\u6BCF\u4E2A\u62C9\u53D6\u8BF7\u6C42\u4E0A\u5B89\u88C5\u3001\u6784\u5EFA\u548C\u6D4B\u8BD5\u7684 CI \u5DE5\u4F5C\u6D41\uFF0C\u5E76\u63D0\u4EA4\u9501\u6587\u4EF6\u3002" },
+    "OPS-002": { why: "\u6CA1\u6709\u6D4B\u8BD5\u547D\u4EE4\u6216\u6D4B\u8BD5\u6587\u4EF6\uFF0C\u4EBA\u548C\u7F16\u7A0B\u52A9\u624B\u90FD\u65E0\u6CD5\u786E\u8BA4\u6539\u52A8\u662F\u5426\u5B89\u5168\u3002", fix: '\u6DFB\u52A0\u771F\u6B63\u53EF\u8FD0\u884C\u7684 "test" \u811A\u672C\uFF0C\u4EE5\u53CA\u8986\u76D6\u4E3B\u8981\u6D41\u7A0B\u7684\u6D4B\u8BD5\u3002' },
+    "OPS-003": { why: "\u672A\u56FA\u5B9A\u7248\u672C\u7684\u57FA\u7840\u955C\u50CF\u4F1A\u5728\u4E0D\u77E5\u4E0D\u89C9\u4E2D\u53D8\u5316\uFF0C\u4EE5 root \u8FD0\u884C\u7684\u5BB9\u5668\u4F1A\u653E\u5927\u7F3A\u9677\u7684\u5F71\u54CD\uFF0C\u7F3A\u5C11 .dockerignore \u4F1A\u628A\u673A\u5BC6\u6253\u8FDB\u955C\u50CF\u3002", fix: "\u7528\u6807\u7B7E\u6216\u6458\u8981\u56FA\u5B9A\u57FA\u7840\u955C\u50CF\uFF0C\u5207\u6362\u5230\u975E root \u7684 USER\uFF0C\u907F\u514D\u7528 ADD \u4E0B\u8F7D URL\uFF0C\u5E76\u6DFB\u52A0 .dockerignore\u3002" }
+  }
+};
+
+// src/mcp.ts
+var PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+var TOOL_IDS = ["all", ...TOOLS.map((x) => x.id)];
+var toolsList = [
+  {
+    name: "scan",
+    description: "Run RepoRefit checks on a local project folder (read-only, no upload). Returns a summary and findings with rule ID, severity, confidence, file, line, evidence (secrets masked), fix and how to verify.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Project folder (absolute, or relative to the server working directory)." },
+        tool: { type: "string", enum: TOOL_IDS, description: "Which checks to run. Default all." },
+        lang: { type: "string", enum: ["en", "ko", "ja", "zh-Hans"], description: "Message language. Default en." },
+        max_findings: { type: "integer", minimum: 1, maximum: 500, description: "Limit the number of findings returned. Default 100." }
+      },
+      required: ["path"]
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  {
+    name: "generate_fix_instructions",
+    description: "Scan a local project folder and return the AI fix plan (Markdown): prioritized tasks with where, what to change, what to keep and how to check.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        tool: { type: "string", enum: TOOL_IDS },
+        lang: { type: "string", enum: ["en", "ko", "ja", "zh-Hans"] }
+      },
+      required: ["path"]
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  {
+    name: "list_rules",
+    description: "List RepoRefit rule IDs with names and documentation links, optionally for one tool.",
+    inputSchema: { type: "object", properties: { tool: { type: "string", enum: TOOL_IDS }, lang: { type: "string", enum: ["en", "ko", "ja", "zh-Hans"] } } },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  {
+    name: "explain_rule",
+    description: "Explain one rule: what it checks, why it matters and how to fix it.",
+    inputSchema: { type: "object", properties: { rule_id: { type: "string", enum: [...RULE_ORDER] }, lang: { type: "string", enum: ["en", "ko", "ja", "zh-Hans"] } }, required: ["rule_id"] },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  }
+];
+var SUFFIX = { "SEC-002": ".local", "MD-001": ".m2", "MD-002": ".m2", "MD-003": ".m1", "AI-001": ".m2", "AI-002": ".m2", "AI-003": ".m2", "AI-004": ".m2" };
+var scopeKey = (id) => `${id.toLowerCase().replace("-", "")}.scope${SUFFIX[id] ?? ""}`;
+var ToolError = class extends Error {
+};
+function folder(p) {
+  if (typeof p !== "string" || !p.trim()) throw new ToolError("path is required");
+  const abs = resolve2(p);
+  let st;
+  try {
+    st = statSync(abs);
+  } catch {
+    throw new ToolError(`Folder not found: ${abs}`);
+  }
+  if (!st.isDirectory()) throw new ToolError(`Not a folder: ${abs}`);
+  return abs;
+}
+var loc = (l) => typeof l === "string" ? toLocale(l) ?? "en" : "en";
+var tool = (v) => {
+  if (v === void 0) return null;
+  if (typeof v !== "string" || !TOOL_IDS.includes(v)) throw new ToolError(`Unknown tool: ${String(v)}`);
+  return v;
+};
+function summarize(r, locale, max) {
+  const c = r.report.coverage;
+  return {
+    engine: ENGINE_VERSION,
+    ruleset: RULESET_VERSION,
+    tool: r.tool,
+    status: r.findings.length ? "findings" : c.partial ? "partial-clean" : "clean",
+    checks: { evaluated: r.evaluated, passed: r.passed },
+    findings_total: r.findings.length,
+    by_severity: { high: r.bySeverity.high, medium: r.bySeverity.medium, low: r.bySeverity.low },
+    coverage: { files_listed: c.discovered, files_read: c.inspected, partial: c.partial, reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params)) },
+    findings: r.findings.slice(0, max).map((f) => ({
+      rule: f.ruleId,
+      severity: f.severity,
+      confidence: f.confidence,
+      file: f.location.line ? f.location.path : null,
+      line: f.location.line || null,
+      message: t(locale, f.messageKey, f.params),
+      evidence: f.evidence || void 0,
+      fix: t(locale, f.recommendation.messageKey, f.recommendation.params),
+      verify: t(locale, f.verification.messageKey, f.verification.params),
+      docs: ruleDocUrl(locale, f.ruleId)
+    }))
+  };
+}
+async function callTool(name, args) {
+  const locale = loc(args.lang);
+  if (name === "scan") {
+    const max = typeof args.max_findings === "number" ? Math.min(500, Math.max(1, Math.floor(args.max_findings))) : 100;
+    const r = await runFolder(folder(args.path), { tool: tool(args.tool) });
+    return JSON.stringify(summarize(r, locale, max), null, 2);
+  }
+  if (name === "generate_fix_instructions") {
+    const r = await runFolder(folder(args.path), { tool: tool(args.tool) });
+    return renderFixPlan(r.report, locale);
+  }
+  if (name === "list_rules") {
+    const ids = rulesFor(tool(args.tool) ?? "all").filter((id) => id !== "INV-001");
+    return JSON.stringify(ids.map((id) => ({ id, name: t(locale, `rule.${id}`), docs: ruleDocUrl(locale, id) })), null, 2);
+  }
+  if (name === "explain_rule") {
+    const id = args.rule_id;
+    if (typeof id !== "string" || !RULE_ORDER.includes(id)) throw new ToolError(`Unknown rule: ${String(id)}`);
+    const d = ruleDocs[locale][id];
+    return JSON.stringify({ id, name: t(locale, `rule.${id}`), checks: t(locale, scopeKey(id)), why: d.why, fix: d.fix, docs: ruleDocUrl(locale, id) }, null, 2);
+  }
+  throw new ToolError(`Unknown tool: ${name}`);
+}
+async function handle(msg3) {
+  const reply = (result) => ({ jsonrpc: "2.0", id: msg3.id, result });
+  const fail = (code2, message) => ({ jsonrpc: "2.0", id: msg3.id ?? null, error: { code: code2, message } });
+  if (msg3.id === void 0) return null;
+  switch (msg3.method) {
+    case "initialize": {
+      const asked = String(msg3.params?.protocolVersion ?? "");
+      return reply({
+        protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "reporefit", title: "RepoRefit", version: VERSION },
+        instructions: "RepoRefit checks local project folders for AI coding issues (instruction files, secrets, MCP, dependencies, structure, deploy). Read-only, no network. Use scan first, then generate_fix_instructions or explain_rule."
+      });
+    }
+    case "ping":
+      return reply({});
+    case "tools/list":
+      return reply({ tools: toolsList });
+    case "tools/call": {
+      const name = String(msg3.params?.name ?? "");
+      const args = msg3.params?.arguments ?? {};
+      try {
+        return reply({ content: [{ type: "text", text: await callTool(name, args) }], isError: false });
+      } catch (e) {
+        if (e instanceof ToolError) return reply({ content: [{ type: "text", text: e.message }], isError: true });
+        return reply({ content: [{ type: "text", text: `RepoRefit failed: ${e.message}` }], isError: true });
+      }
+    }
+    default:
+      return fail(-32601, `Method not found: ${msg3.method}`);
+  }
+}
+function serveStdio() {
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", async (line) => {
+    if (!line.trim()) return;
+    let msg3;
+    try {
+      msg3 = JSON.parse(line);
+    } catch {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }) + "\n");
+      return;
+    }
+    const out = await handle(msg3);
+    if (out) process.stdout.write(JSON.stringify(out) + "\n");
+  });
+  process.stderr.write(`RepoRefit MCP server ${VERSION} ready (stdio, read-only, no network)
+`);
+}
+
 // src/cli.ts
-var VERSION = "0.2.0";
 var DOCS = "https://reporefit.com/en/cli/";
 var RULES_URL = (locale, id) => `https://reporefit.com/${locale === "zh-Hans" ? "zh-cn" : locale}/rules/#${id.toLowerCase()}`;
 var HELP = `RepoRefit ${VERSION} (engine ${ENGINE_VERSION}, rules ${RULESET_VERSION})
@@ -10976,6 +11313,7 @@ Commands:
   badge [folder]            write a README badge SVG (counts only)
   compare <before> <after>  compare two copies of a project: findings and estimated tokens
   rules                     list rule IDs with their documentation links
+  mcp                       run as an MCP server over stdio (for Claude Code, Cursor and other agents)
   help | version
 
 Options:
@@ -10992,7 +11330,7 @@ Options:
 
 Exit codes: 0 ok, 1 findings at or above --fail-on, 2 usage or read error, 130 cancelled.
 Docs: ${DOCS}`;
-var COMMANDS = /* @__PURE__ */ new Set(["scan", "fix", "report", "badge", "compare", "rules", "help", "version"]);
+var COMMANDS = /* @__PURE__ */ new Set(["scan", "fix", "report", "badge", "compare", "rules", "mcp", "help", "version"]);
 var VALUED = /* @__PURE__ */ new Set(["tool", "format", "out", "lang", "fail-on", "ignore", "max-files", "max-read-mb"]);
 function parse2(argv) {
   const opts = {};
@@ -11066,9 +11404,14 @@ Run "reporefit help" for usage.
   if (command === "version") return io.out(`${VERSION} (engine ${ENGINE_VERSION}, rules ${RULESET_VERSION})
 `), 0;
   const locale = toLocale(opts.lang ?? "en") ?? "en";
+  if (command === "mcp") {
+    serveStdio();
+    return new Promise(() => {
+    });
+  }
   if (command === "rules") {
-    const tool = opts.tool ?? "all";
-    const ids = rulesFor(tool).filter((id) => id !== "INV-001");
+    const tool2 = opts.tool ?? "all";
+    const ids = rulesFor(tool2).filter((id) => id !== "INV-001");
     io.out(ids.map((id) => `${id.padEnd(8)} ${t(locale, `rule.${id}`)}  ${RULES_URL(locale, id)}`).join("\n") + "\n");
     return 0;
   }
@@ -11092,12 +11435,12 @@ Run "reporefit help" for usage.
     onProgress: p.flags.has("quiet") ? void 0 : progressPrinter(io),
     now: io.now
   };
-  const scan = async (folder) => {
+  const scan = async (folder2) => {
     try {
-      return await runFolder(folder, runOpts);
+      return await runFolder(folder2, runOpts);
     } catch (e) {
       if (e instanceof ScanCancelledError) return io.err("\nCancelled.\n"), 130;
-      io.err(`Cannot read ${folder}: ${e.message}
+      io.err(`Cannot read ${folder2}: ${e.message}
 `);
       return 2;
     }

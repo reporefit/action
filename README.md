@@ -42,8 +42,17 @@ The action only reads files. It never runs the project's scripts, needs no token
 file annotations; Markdown and JSON reports and the AI fix plan are written to the runner's temp folder.
 Inputs, outputs and examples: https://reporefit.com/en/github-actions/
 
+## MCP server (Claude Code, Cursor, Codex)
+
+```sh
+claude mcp add reporefit -- npx -y reporefit mcp
+```
+
+Tools: scan, generate_fix_instructions, list_rules, explain_rule. Local, read-only, no network.
+Setup for other clients: https://reporefit.com/en/mcp/
+
 ## Rules
 
 Every rule ID (for example `SEC-001`) is explained at https://reporefit.com/en/rules/
 
-RepoRefit 0.1.0 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md
+RepoRefit 0.3.0 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md

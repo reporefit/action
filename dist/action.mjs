@@ -26,7 +26,8 @@ var LIMITS = {
     maxLockfileBytes: 5 * MiB,
     targetMs: 6e4,
     hardTimeoutMs: 12e4,
-    maxGithubRequests: 40
+    maxGithubRequests: 40,
+    maxGithubRawReads: 1e3
   },
   mobile: {
     maxInputBytes: 10 * MiB,
@@ -37,7 +38,8 @@ var LIMITS = {
     maxLockfileBytes: 2 * MiB,
     targetMs: 3e4,
     hardTimeoutMs: 6e4,
-    maxGithubRequests: 40
+    maxGithubRequests: 40,
+    maxGithubRawReads: 300
   }
 };
 function limitsFor(profile, overrides = {}) {
@@ -7739,19 +7741,42 @@ function gitignoreMatcher(text3) {
     return ignored;
   };
 }
-function checkSensitiveFiles(paths, gitignore, fromGithub) {
+var PUBLIC_ENV = /^(PUBLIC_|NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_|NUXT_PUBLIC_|GATSBY_)/;
+var TEST_DIR = /(^|\/)(test|tests|__tests__|spec|fixtures?|testdata|examples?|samples?)\//i;
+function holdsNothingSecret(kind, text3) {
+  if (text3 === void 0) return false;
+  const lines = text3.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith(";"));
+  if (kind === "env-file") {
+    return lines.every((l) => {
+      const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(l);
+      if (!m) return true;
+      const value = m[2].replace(/^["']|["']$/g, "").trim();
+      return value === "" || PUBLIC_ENV.test(m[1]);
+    });
+  }
+  if (kind === "package-auth") {
+    return !lines.some((l) => {
+      const m = /(?:_auth(?:Token)?|_password|password|username|token)\s*[:=]\s*(.*)$/i.exec(l);
+      return m !== null && m[1].trim() !== "" && !/^["']?\$\{[A-Za-z_][A-Za-z0-9_]*\}["']?$/.test(m[1].trim());
+    });
+  }
+  return false;
+}
+function checkSensitiveFiles(paths, gitignore, fromGithub, texts = /* @__PURE__ */ new Map()) {
   const ignored = gitignoreMatcher(gitignore);
   const findings = [];
   for (const path of [...paths].sort()) {
     const base2 = path.slice(path.lastIndexOf("/") + 1);
     const hit = SENSITIVE.find((s) => s.test(base2, path));
     if (!hit) continue;
+    if ((hit.kind === "env-file" || hit.kind === "package-auth" && /^\.(npmrc|pypirc)$/.test(base2)) && holdsNothingSecret(hit.kind, texts.get(path))) continue;
+    const testMaterial = hit.kind === "private-key-file" && TEST_DIR.test(path);
     const isIgnored = ignored(path);
     findings.push({
       id: `SEC-002-${fnv1a(`${path}:${hit.kind}`)}`,
       ruleId: "SEC-002",
       // On GitHub the file is committed whatever .gitignore says.
-      severity: fromGithub || !isIgnored ? "high" : "medium",
+      severity: testMaterial ? "low" : fromGithub || !isIgnored ? "high" : "medium",
       confidence: "medium",
       messageKey: fromGithub ? "sec002.committed" : isIgnored ? "sec002.ignoredButIncluded" : "sec002.notIgnored",
       params: { kind: hit.kind, path },
@@ -8519,6 +8544,30 @@ function checkDeploy(docs, index2) {
 // ../core/src/rules/dependencies.ts
 var isLock = (p) => /(^|\/)package-lock\.json$|(^|\/)npm-shrinkwrap\.json$/.test(p);
 var isReq = (p) => /(^|\/)requirements[^/]*\.txt$/.test(p);
+var isPnpmLock = (p) => /(^|\/)pnpm-lock\.yaml$/.test(p);
+function fromPnpmLock(doc, out) {
+  let inPackages = false;
+  const seen = /* @__PURE__ */ new Set();
+  doc.text.split(/\r?\n/).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      inPackages = /^packages:\s*$/.test(raw);
+      return;
+    }
+    if (!inPackages) return;
+    const m = /^ {2}'?\/?((?:@[^/@'\s]+\/)?[^/@'\s(]+)[@/]([^/'\s(:]+)(?:\([^']*\))*'?:\s*$/.exec(raw);
+    if (!m) return;
+    const name = m[1];
+    const version = m[2];
+    if (/^(link:|file:|git\+|github:|https?:)/.test(version)) {
+      out.excluded.push({ source: doc.path, line: i + 1, name, reason: "local" });
+      return;
+    }
+    const key = `${name}@${version}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.packages.push({ ecosystem: "npm", name, version, source: doc.path, scoped: name.startsWith("@") });
+  });
+}
 function fromPackageLock(doc, out) {
   let json;
   try {
@@ -8574,6 +8623,9 @@ function extractDependencies(docs) {
     if (isLock(doc.path)) {
       out.lockfiles.push(doc.path);
       fromPackageLock(doc, out);
+    } else if (isPnpmLock(doc.path)) {
+      out.lockfiles.push(doc.path);
+      fromPnpmLock(doc, out);
     } else if (isReq(doc.path)) {
       out.lockfiles.push(doc.path);
       fromRequirements(doc, out);
@@ -9248,15 +9300,17 @@ async function runScan(adapter, ctx) {
   const listed = new Set(adapter.files.filter((f) => f.excluded !== "unsafe-path").map((f) => f.path));
   const mdPartial = stoppedEarly || readFailures > 0;
   const md001 = checkHeadings(mdDocs, eligibleMd, mdPartial);
-  const md002 = checkDuplicates(mdDocs, eligibleMd, mdPartial);
   const md003 = checkRelativeLinks(mdDocs, { files: listed, directories: adapter.directories, listComplete: adapter.listComplete }, eligibleMd, mdPartial);
   const agents = runAgentRules({ docs: mdDocs, files: listed, listComplete: adapter.listComplete });
+  const contextPaths = new Set(agents.metrics.docs.map((d) => d.path));
+  const contextDocs = mdDocs.filter((d) => contextPaths.has(d.path));
+  const md002 = checkDuplicates(contextDocs, contextDocs.length, mdPartial);
   const deps = extractDependencies(docs);
   const dup = checkDuplicateCode(docs);
   const arc = checkArchitecture(docs, { files: listed, listComplete: adapter.listComplete });
   const ops = checkDeploy(docs, { files: listed, listComplete: adapter.listComplete });
   const sec001 = checkSecrets(docs, candidates.length, mdPartial);
-  const sec002 = checkSensitiveFiles([...listed], docs.find((d) => d.path === ".gitignore")?.text ?? null, adapter.kind === "github");
+  const sec002 = checkSensitiveFiles([...listed], docs.find((d) => d.path === ".gitignore")?.text ?? null, adapter.kind === "github", new Map(docs.map((d) => [d.path, d.text])));
   agents.metrics.duplicatePreviews = duplicatePreviews(mdDocs, md002.findings, new Set(agents.metrics.docs.map((doc) => doc.path)));
   const partial = !adapter.listComplete || reasons.length > 0;
   const coverage = {
@@ -9353,6 +9407,7 @@ var en2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "Also at",
+  "report.ruleDoc": "About this rule",
   "report.ai.title": "AI instruction files and token estimate",
   "report.ai.method": "Method",
   "report.ai.methodNote": "Estimate only: each CJK character counts 1, every other non-space run counts ceil(length/4). Real model tokenizers differ. Not usage or cost.",
@@ -9428,6 +9483,7 @@ var ko2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\uB2E4\uB978 \uC704\uCE58",
+  "report.ruleDoc": "\uADDC\uCE59 \uC124\uBA85",
   "report.ai.title": "AI \uC9C0\uC2DC \uD30C\uC77C\uACFC \uD1A0\uD070 \uCD94\uC815",
   "report.ai.method": "\uBC29\uC2DD",
   "report.ai.methodNote": "\uCD94\uC815\uAC12\uC785\uB2C8\uB2E4. \uD55C\uC911\uC77C \uBB38\uC790\uB294 1, \uADF8 \uBC16\uC758 \uACF5\uBC31 \uC5C6\uB294 \uB369\uC5B4\uB9AC\uB294 ceil(\uAE38\uC774/4)\uB85C \uC149\uB2C8\uB2E4. \uC2E4\uC81C \uBAA8\uB378 tokenizer\uC640 \uB2E4\uB974\uBA70 \uC0AC\uC6A9\uB7C9\xB7\uBE44\uC6A9\uC774 \uC544\uB2D9\uB2C8\uB2E4.",
@@ -9503,6 +9559,7 @@ var ja2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\u307B\u304B\u306E\u4F4D\u7F6E",
+  "report.ruleDoc": "\u898F\u5247\u306E\u8AAC\u660E",
   "report.ai.title": "AI \u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3068\u30C8\u30FC\u30AF\u30F3\u63A8\u5B9A",
   "report.ai.method": "\u65B9\u5F0F",
   "report.ai.methodNote": "\u63A8\u5B9A\u5024\u3067\u3059\u3002CJK \u6587\u5B57\u306F 1\u3001\u305D\u308C\u4EE5\u5916\u306E\u7A7A\u767D\u3092\u542B\u307E\u306A\u3044\u307E\u3068\u307E\u308A\u306F ceil(\u9577\u3055/4) \u3068\u6570\u3048\u307E\u3059\u3002\u5B9F\u969B\u306E\u30E2\u30C7\u30EB\u306E tokenizer \u3068\u306F\u7570\u306A\u308A\u3001\u4F7F\u7528\u91CF\u30FB\u8CBB\u7528\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
@@ -9578,6 +9635,7 @@ var zh2 = {
   "platform.claude": "Claude Code",
   "platform.gemini": "Gemini CLI",
   "report.related": "\u5176\u4ED6\u4F4D\u7F6E",
+  "report.ruleDoc": "\u89C4\u5219\u8BF4\u660E",
   "report.ai.title": "AI \u6307\u4EE4\u6587\u4EF6\u4E0E token \u4F30\u7B97",
   "report.ai.method": "\u65B9\u6CD5",
   "report.ai.methodNote": "\u4EC5\u4E3A\u4F30\u7B97:\u6BCF\u4E2A\u4E2D\u65E5\u97E9\u5B57\u7B26\u8BA1 1,\u5176\u4ED6\u4E0D\u542B\u7A7A\u767D\u7684\u7247\u6BB5\u8BA1 ceil(\u957F\u5EA6/4)\u3002\u4E0E\u5B9E\u9645\u6A21\u578B tokenizer \u4E0D\u540C,\u4E0D\u4EE3\u8868\u7528\u91CF\u6216\u8D39\u7528\u3002",
@@ -9694,7 +9752,7 @@ var enT = {
   "agt002.fix": "Pick one {topic} rule, keep it in one shared file and remove the others.",
   "rule.DEP-001": "Pinned dependency versions",
   "rule.DEP-002": "Known vulnerabilities (OSV)",
-  "dep001.scope": "Reads exact versions from npm package-lock.json and Python requirements*.txt on your device. Ranges, local paths and URLs are listed as excluded.",
+  "dep001.scope": "Reads exact versions from npm package-lock.json, pnpm-lock.yaml and Python requirements*.txt on your device. Ranges, local paths and URLs are listed as excluded.",
   "dep002.scope": "Looks up only the packages you select on OSV (osv.dev), sending ecosystem, name and exact version.",
   "dep001.unpinned": '"{name}" has no exact version, so it cannot be checked.',
   "dep001.unpinned.fix": 'Pin "{name}" with == to the version you use (or generate a lock file).',
@@ -9743,7 +9801,7 @@ var enT = {
   "sec002.notIgnored": '{path} ("{kind}") is in the project and not covered by .gitignore.',
   "sec002.ignoredButIncluded": '{path} ("{kind}") is covered by .gitignore but is included in this archive.',
   "sec002.committed": '{path} ("{kind}") is committed to this GitHub repository.',
-  "sec002.fix.remove": "Remove {path} from the repository, rotate any secrets it held, and add it to .gitignore.",
+  "sec002.fix.remove": "If {path} holds real secrets, remove it from the repository, rotate them and add it to .gitignore. If it only holds public values, you can leave it.",
   "sec002.fix.share": "Leave {path} out of ZIP files you share, or confirm it holds no real secrets."
 };
 var koT = {
@@ -9840,7 +9898,7 @@ var koT = {
   "agt002.fix": "{topic} \uADDC\uCE59\uC744 \uD558\uB098\uB85C \uC815\uD574 \uACF5\uD1B5 \uD30C\uC77C \uD55C \uACF3\uC5D0\uB9CC \uB0A8\uAE30\uACE0 \uB098\uBA38\uC9C0\uB294 \uC9C0\uC6B0\uC138\uC694.",
   "rule.DEP-001": "\uC758\uC874\uC131 \uBC84\uC804 \uACE0\uC815",
   "rule.DEP-002": "\uC54C\uB824\uC9C4 \uCDE8\uC57D\uC810(OSV)",
-  "dep001.scope": "npm package-lock.json\uACFC Python requirements*.txt\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4. \uBC94\uC704 \uBC84\uC804, \uB85C\uCEEC \uACBD\uB85C, URL\uC740 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
+  "dep001.scope": "npm package-lock.json, pnpm-lock.yaml, Python requirements*.txt\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4. \uBC94\uC704 \uBC84\uC804, \uB85C\uCEEC \uACBD\uB85C, URL\uC740 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
   "dep002.scope": "\uACE0\uB978 \uD328\uD0A4\uC9C0\uB9CC OSV(osv.dev)\uC5D0 \uC870\uD68C\uD558\uBA70, \uC0DD\uD0DC\uACC4\xB7\uC774\uB984\xB7\uC815\uD655\uD55C \uBC84\uC804\uB9CC \uBCF4\uB0C5\uB2C8\uB2E4.",
   "dep001.unpinned": '"{name}"\uC5D0 \uC815\uD655\uD55C \uBC84\uC804\uC774 \uC5C6\uC5B4 \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.',
   "dep001.unpinned.fix": '"{name}"\uC744(\uB97C) \uC2E4\uC81C \uC4F0\uB294 \uBC84\uC804\uC73C\uB85C == \uACE0\uC815\uD558\uAC70\uB098 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uB9CC\uB4DC\uC138\uC694.',
@@ -9889,7 +9947,7 @@ var koT = {
   "sec002.notIgnored": '{path}("{kind}")\uC774(\uAC00) \uD504\uB85C\uC81D\uD2B8\uC5D0 \uC788\uACE0 .gitignore\uC5D0 \uD3EC\uD568\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.',
   "sec002.ignoredButIncluded": '{path}("{kind}")\uC740(\uB294) .gitignore\uC5D0 \uC788\uC9C0\uB9CC \uC774 \uC555\uCD95 \uD30C\uC77C\uC5D0 \uB4E4\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.',
   "sec002.committed": '{path}("{kind}")\uC774(\uAC00) \uC774 GitHub \uC800\uC7A5\uC18C\uC5D0 \uCEE4\uBC0B\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4.',
-  "sec002.fix.remove": "\uC800\uC7A5\uC18C\uC5D0\uC11C {path}\uC744(\uB97C) \uC9C0\uC6B0\uACE0, \uADF8 \uC548\uC758 \uBE44\uBC00 \uD0A4\uB97C \uAD50\uCCB4\uD55C \uB4A4 .gitignore\uC5D0 \uCD94\uAC00\uD558\uC138\uC694.",
+  "sec002.fix.remove": "{path}\uC5D0 \uC2E4\uC81C \uBE44\uBC00\uAC12\uC774 \uC788\uB2E4\uBA74 \uC800\uC7A5\uC18C\uC5D0\uC11C \uC9C0\uC6B0\uACE0 \uAC12\uC744 \uAD50\uCCB4\uD55C \uB4A4 .gitignore\uC5D0 \uCD94\uAC00\uD558\uC138\uC694. \uACF5\uAC1C\uD574\uB3C4 \uB418\uB294 \uAC12\uB9CC \uC788\uB2E4\uBA74 \uADF8\uB300\uB85C \uB46C\uB3C4 \uB3FC\uC694.",
   "sec002.fix.share": "\uACF5\uC720\uD558\uB294 ZIP\uC5D0\uC11C {path}\uC744(\uB97C) \uBE7C\uAC70\uB098, \uC2E4\uC81C \uBE44\uBC00 \uC815\uBCF4\uAC00 \uC5C6\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694."
 };
 var jaT = {
@@ -9986,7 +10044,7 @@ var jaT = {
   "agt002.fix": "{topic} \u306E\u30EB\u30FC\u30EB\u3092 1 \u3064\u306B\u6C7A\u3081\u3001\u5171\u901A\u30D5\u30A1\u30A4\u30EB 1 \u304B\u6240\u3060\u3051\u306B\u6B8B\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "rule.DEP-001": "\u4F9D\u5B58\u95A2\u4FC2\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u56FA\u5B9A",
   "rule.DEP-002": "\u65E2\u77E5\u306E\u8106\u5F31\u6027(OSV)",
-  "dep001.scope": "npm \u306E package-lock.json \u3068 Python \u306E requirements*.txt \u304B\u3089\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001URL \u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
+  "dep001.scope": "npm \u306E package-lock.json\u3001pnpm-lock.yaml \u3068 Python \u306E requirements*.txt \u304B\u3089\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001URL \u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
   "dep002.scope": "\u9078\u3093\u3060\u30D1\u30C3\u30B1\u30FC\u30B8\u3060\u3051\u3092 OSV(osv.dev)\u306B\u7167\u4F1A\u3057\u3001\u30A8\u30B3\u30B7\u30B9\u30C6\u30E0\u30FB\u540D\u524D\u30FB\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3060\u3051\u3092\u9001\u308A\u307E\u3059\u3002",
   "dep001.unpinned": '"{name}" \u306B\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u304C\u306A\u3044\u305F\u3081\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3002',
   "dep001.unpinned.fix": '"{name}" \u3092\u4F7F\u7528\u4E2D\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306B == \u3067\u56FA\u5B9A\u3059\u308B\u304B\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u4F5C\u6210\u3057\u3066\u304F\u3060\u3055\u3044\u3002',
@@ -10035,7 +10093,7 @@ var jaT = {
   "sec002.notIgnored": '{path}("{kind}")\u304C\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306B\u3042\u308A\u3001.gitignore \u306E\u5BFE\u8C61\u306B\u306A\u3063\u3066\u3044\u307E\u305B\u3093\u3002',
   "sec002.ignoredButIncluded": '{path}("{kind}")\u306F .gitignore \u306E\u5BFE\u8C61\u3067\u3059\u304C\u3001\u3053\u306E\u30A2\u30FC\u30AB\u30A4\u30D6\u306B\u542B\u307E\u308C\u3066\u3044\u307E\u3059\u3002',
   "sec002.committed": '{path}("{kind}")\u304C\u3053\u306E GitHub \u30EA\u30DD\u30B8\u30C8\u30EA\u306B\u30B3\u30DF\u30C3\u30C8\u3055\u308C\u3066\u3044\u307E\u3059\u3002',
-  "sec002.fix.remove": "\u30EA\u30DD\u30B8\u30C8\u30EA\u304B\u3089 {path} \u3092\u524A\u9664\u3057\u3001\u542B\u307E\u308C\u3066\u3044\u305F\u8A8D\u8A3C\u60C5\u5831\u3092\u5DEE\u3057\u66FF\u3048\u3001.gitignore \u306B\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "sec002.fix.remove": "{path} \u306B\u672C\u7269\u306E\u79D8\u5BC6\u306E\u5024\u304C\u3042\u308B\u306A\u3089\u3001\u30EA\u30DD\u30B8\u30C8\u30EA\u304B\u3089\u524A\u9664\u3057\u3066\u5024\u3092\u5DEE\u3057\u66FF\u3048\u3001.gitignore \u306B\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u516C\u958B\u3057\u3066\u3088\u3044\u5024\u3060\u3051\u306A\u3089\u305D\u306E\u307E\u307E\u3067\u69CB\u3044\u307E\u305B\u3093\u3002",
   "sec002.fix.share": "\u5171\u6709\u3059\u308B ZIP \u304B\u3089 {path} \u3092\u9664\u304F\u304B\u3001\u5B9F\u969B\u306E\u6A5F\u5BC6\u60C5\u5831\u304C\u542B\u307E\u308C\u3066\u3044\u306A\u3044\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002"
 };
 var zhT = {
@@ -10132,7 +10190,7 @@ var zhT = {
   "agt002.fix": "\u786E\u5B9A\u4E00\u6761 {topic} \u89C4\u5219\uFF0C\u53EA\u5728\u4E00\u4E2A\u5171\u4EAB\u6587\u4EF6\u4E2D\u4FDD\u7559\uFF0C\u5220\u9664\u5176\u4ED6\u5199\u6CD5\u3002",
   "rule.DEP-001": "\u4F9D\u8D56\u7248\u672C\u56FA\u5B9A",
   "rule.DEP-002": "\u5DF2\u77E5\u6F0F\u6D1E\uFF08OSV\uFF09",
-  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6 npm package-lock.json \u548C Python requirements*.txt \u4E2D\u7684\u786E\u5207\u7248\u672C\u3002\u7248\u672C\u8303\u56F4\u3001\u672C\u5730\u8DEF\u5F84\u548C URL \u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
+  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6 npm package-lock.json\u3001pnpm-lock.yaml \u548C Python requirements*.txt \u4E2D\u7684\u786E\u5207\u7248\u672C\u3002\u7248\u672C\u8303\u56F4\u3001\u672C\u5730\u8DEF\u5F84\u548C URL \u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
   "dep002.scope": "\u53EA\u628A\u4F60\u9009\u62E9\u7684\u5305\u53D1\u9001\u5230 OSV\uFF08osv.dev\uFF09\u67E5\u8BE2\uFF0C\u4EC5\u5305\u542B\u751F\u6001\u7CFB\u7EDF\u3001\u540D\u79F0\u548C\u786E\u5207\u7248\u672C\u3002",
   "dep001.unpinned": '"{name}" \u6CA1\u6709\u786E\u5207\u7248\u672C\uFF0C\u65E0\u6CD5\u68C0\u67E5\u3002',
   "dep001.unpinned.fix": '\u7528 == \u5C06 "{name}" \u56FA\u5B9A\u5230\u5B9E\u9645\u4F7F\u7528\u7684\u7248\u672C\uFF0C\u6216\u751F\u6210\u9501\u6587\u4EF6\u3002',
@@ -10181,7 +10239,7 @@ var zhT = {
   "sec002.notIgnored": '{path}\uFF08"{kind}"\uFF09\u5728\u9879\u76EE\u4E2D\uFF0C\u4E14\u672A\u88AB .gitignore \u5FFD\u7565\u3002',
   "sec002.ignoredButIncluded": '{path}\uFF08"{kind}"\uFF09\u5DF2\u5728 .gitignore \u4E2D\uFF0C\u4F46\u5305\u542B\u5728\u8FD9\u4E2A\u538B\u7F29\u5305\u91CC\u3002',
   "sec002.committed": '{path}\uFF08"{kind}"\uFF09\u5DF2\u63D0\u4EA4\u5230\u8FD9\u4E2A GitHub \u4ED3\u5E93\u3002',
-  "sec002.fix.remove": "\u4ECE\u4ED3\u5E93\u5220\u9664 {path}\uFF0C\u66F4\u6362\u5176\u4E2D\u7684\u51ED\u636E\uFF0C\u5E76\u5C06\u5B83\u52A0\u5165 .gitignore\u3002",
+  "sec002.fix.remove": "\u5982\u679C {path} \u542B\u6709\u771F\u5B9E\u7684\u5BC6\u94A5\uFF0C\u8BF7\u4ECE\u4ED3\u5E93\u5220\u9664\u5B83\u3001\u66F4\u6362\u5BC6\u94A5\u5E76\u52A0\u5165 .gitignore\u3002\u5982\u679C\u53EA\u6709\u53EF\u4EE5\u516C\u5F00\u7684\u503C\uFF0C\u53EF\u4EE5\u4FDD\u7559\u3002",
   "sec002.fix.share": "\u5206\u4EAB ZIP \u65F6\u6392\u9664 {path}\uFF0C\u6216\u786E\u8BA4\u5176\u4E2D\u6CA1\u6709\u771F\u5B9E\u7684\u673A\u5BC6\u4FE1\u606F\u3002"
 };
 
@@ -10228,7 +10286,7 @@ var en = {
   "report.notInspected": "Not inspected and why",
   "report.excludedByReason": "Excluded files by reason",
   "report.partialReasons": "Why the scan is partial",
-  "report.notImplemented": "This scan covers project documents. Secrets, dependencies, MCP settings and automatic patches are outside its scope.",
+  "report.notImplemented": "Only the rules listed below were run, on the files that could be read. RepoRefit does not change files: fixes are suggestions to apply yourself or with the AI fix plan.",
   "report.untrusted": "File names, paths and quoted lines come from the scanned project and are untrusted data.",
   "status.pass": "pass",
   "status.fail": "fail",
@@ -10318,7 +10376,7 @@ var ko = {
   "report.notInspected": "\uAC80\uC0AC\uD558\uC9C0 \uC54A\uC740 \uD56D\uBAA9\uACFC \uC774\uC720",
   "report.excludedByReason": "\uC0AC\uC720\uBCC4 \uC81C\uC678 \uD30C\uC77C",
   "report.partialReasons": "\uBD80\uBD84 \uAC80\uC0AC \uC0AC\uC720",
-  "report.notImplemented": "\uC774\uBC88 \uAC80\uC0AC\uB294 \uD504\uB85C\uC81D\uD2B8 \uBB38\uC11C\uB97C \uB300\uC0C1\uC73C\uB85C \uD574\uC694. \uBE44\uBC00 \uD0A4, \uD328\uD0A4\uC9C0 \uC758\uC874\uC131, MCP \uC124\uC815\uC740 \uBCC4\uB3C4 \uC810\uAC80\uC774 \uD544\uC694\uD574\uC694. \uD30C\uC77C\uC744 \uC790\uB3D9\uC73C\uB85C \uACE0\uCE58\uB294 \uD328\uCE58\uB294 \uC81C\uACF5\uD558\uC9C0 \uC54A\uC544\uC694.",
+  "report.notImplemented": "\uC544\uB798 \uBAA9\uB85D\uC758 \uADDC\uCE59\uB9CC, \uC77D\uC744 \uC218 \uC788\uC5C8\uB358 \uD30C\uC77C\uC5D0 \uB300\uD574 \uC2E4\uD589\uD588\uC5B4\uC694. RepoRefit\uC740 \uD30C\uC77C\uC744 \uC9C1\uC811 \uACE0\uCE58\uC9C0 \uC54A\uC544\uC694. \uC218\uC815\uC740 \uC9C1\uC811 \uD558\uAC70\uB098 AI \uC218\uC815 \uC9C0\uC2DC\uC11C\uB85C \uC801\uC6A9\uD558\uC138\uC694.",
   "report.untrusted": "\uD30C\uC77C \uC774\uB984\xB7\uACBD\uB85C\xB7\uC778\uC6A9\uD55C \uC904\uC740 \uAC80\uC0AC\uD55C \uD504\uB85C\uC81D\uD2B8\uC5D0\uC11C \uC628 \uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uB370\uC774\uD130\uC785\uB2C8\uB2E4.",
   "status.pass": "\uD1B5\uACFC",
   "status.fail": "\uBB38\uC81C \uBC1C\uACAC",
@@ -10408,7 +10466,7 @@ var ja = {
   "report.notInspected": "\u691C\u67FB\u3057\u306A\u304B\u3063\u305F\u9805\u76EE\u3068\u7406\u7531",
   "report.excludedByReason": "\u7406\u7531\u5225\u306E\u9664\u5916\u30D5\u30A1\u30A4\u30EB",
   "report.partialReasons": "\u90E8\u5206\u691C\u67FB\u306E\u7406\u7531",
-  "report.notImplemented": "\u4ECA\u56DE\u306E\u691C\u67FB\u5BFE\u8C61\u306F\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u6587\u66F8\u3067\u3059\u3002\u30B7\u30FC\u30AF\u30EC\u30C3\u30C8\u3001\u4F9D\u5B58\u30D1\u30C3\u30B1\u30FC\u30B8\u3001MCP \u8A2D\u5B9A\u306E\u78BA\u8A8D\u3084\u3001\u81EA\u52D5\u4FEE\u6B63\u30D1\u30C3\u30C1\u306E\u4F5C\u6210\u306F\u5BFE\u8C61\u5916\u3067\u3059\u3002",
+  "report.notImplemented": "\u4E0B\u306E\u4E00\u89A7\u306E\u898F\u5247\u3060\u3051\u3092\u3001\u8AAD\u307F\u8FBC\u3081\u305F\u30D5\u30A1\u30A4\u30EB\u306B\u5BFE\u3057\u3066\u5B9F\u884C\u3057\u307E\u3057\u305F\u3002RepoRefit \u306F\u30D5\u30A1\u30A4\u30EB\u3092\u76F4\u63A5\u5909\u66F4\u3057\u307E\u305B\u3093\u3002\u4FEE\u6B63\u306F\u81EA\u5206\u3067\u884C\u3046\u304B\u3001AI \u4FEE\u6B63\u6307\u793A\u66F8\u3067\u9069\u7528\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "report.untrusted": "\u30D5\u30A1\u30A4\u30EB\u540D\u30FB\u30D1\u30B9\u30FB\u5F15\u7528\u3057\u305F\u884C\u306F\u691C\u67FB\u3057\u305F\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u7531\u6765\u306E\u4FE1\u983C\u3067\u304D\u306A\u3044\u30C7\u30FC\u30BF\u3067\u3059\u3002",
   "status.pass": "\u5408\u683C",
   "status.fail": "\u554F\u984C\u3042\u308A",
@@ -10498,7 +10556,7 @@ var zhHans = {
   "report.notInspected": "\u672A\u68C0\u67E5\u7684\u9879\u76EE\u53CA\u539F\u56E0",
   "report.excludedByReason": "\u6309\u539F\u56E0\u6392\u9664\u7684\u6587\u4EF6",
   "report.partialReasons": "\u90E8\u5206\u68C0\u67E5\u7684\u539F\u56E0",
-  "report.notImplemented": "\u672C\u6B21\u68C0\u67E5\u9488\u5BF9\u9879\u76EE\u6587\u6863\u3002\u5BC6\u94A5\u3001\u4F9D\u8D56\u9879\u548C MCP \u8BBE\u7F6E\u9700\u8981\u53E6\u884C\u68C0\u67E5\uFF0C\u5DE5\u5177\u4E5F\u4E0D\u4F1A\u751F\u6210\u81EA\u52A8\u4FEE\u6539\u6587\u4EF6\u7684\u8865\u4E01\u3002",
+  "report.notImplemented": "\u53EA\u5BF9\u80FD\u8BFB\u53D6\u7684\u6587\u4EF6\u8FD0\u884C\u4E86\u4E0B\u9762\u5217\u51FA\u7684\u89C4\u5219\u3002RepoRefit \u4E0D\u4F1A\u76F4\u63A5\u4FEE\u6539\u6587\u4EF6\uFF1A\u4FEE\u590D\u9700\u8981\u4F60\u81EA\u5DF1\u5B8C\u6210\uFF0C\u6216\u501F\u52A9 AI \u4FEE\u590D\u6307\u4EE4\u3002",
   "report.untrusted": "\u6587\u4EF6\u540D\u3001\u8DEF\u5F84\u548C\u5F15\u7528\u7684\u884C\u6765\u81EA\u88AB\u68C0\u67E5\u7684\u9879\u76EE,\u5C5E\u4E8E\u4E0D\u53EF\u4FE1\u6570\u636E\u3002",
   "status.pass": "\u901A\u8FC7",
   "status.fail": "\u53D1\u73B0\u95EE\u9898",
@@ -10566,6 +10624,13 @@ function toLocale(code2) {
   return null;
 }
 
+// ../core/src/report/rule-docs.ts
+var PUBLIC_SITE = "https://reporefit.com";
+function ruleDocUrl(locale, ruleId) {
+  const l = locale === "zh-Hans" ? "zh-cn" : locale;
+  return `${PUBLIC_SITE}/${l}/rules/#${ruleId.toLowerCase()}`;
+}
+
 // ../core/src/report/markdown.ts
 function code(text3) {
   const clean = text3.replace(/[\r\n]+/g, " ");
@@ -10602,6 +10667,7 @@ function findingBlock(locale, f, n) {
     `- ${t(locale, "report.fix")}: ${msg(locale, f.recommendation.messageKey, f.recommendation.params)}`,
     `- ${t(locale, "report.verify")}: ${msg(locale, f.verification.messageKey, f.verification.params)}`,
     ...f.related && f.related.length > 0 ? [`- ${t(locale, "report.related")}: ${f.related.map((r) => code(`${r.path}:${r.line}`)).join(", ")}`] : [],
+    `- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`,
     `- ID: ${code(f.id)}`,
     "",
     `${t(locale, "report.evidence")} (${code(where2)}):`,
@@ -10757,6 +10823,7 @@ function renderFixPlan(report, locale) {
     out.push(`- ${t(locale, "fixplan.change")}: ${msg2(locale, f.recommendation.messageKey, f.recommendation.params)}`);
     out.push(`- ${t(locale, "fixplan.keep")}`);
     out.push(`- ${t(locale, "fixplan.verify")}: ${msg2(locale, f.verification.messageKey, f.verification.params)}`);
+    out.push(`- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`);
     if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced2(f.evidence));
     out.push("");
   });
@@ -10823,7 +10890,7 @@ function allToolsSummary(report, tools) {
       const findings = rs.reduce((n, r) => n + r.findings.length, 0);
       const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
       const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
-      const status = ran.length === 0 ? "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
+      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
       return { tool: t2.id, status, findings, high };
     })
   };

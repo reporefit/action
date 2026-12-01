@@ -1,6 +1,6 @@
 {
   "name": "reporefit",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Check AI coding projects (instructions, tokens, secrets, MCP, dependencies, structure, deploy setup) on your own machine. Nothing is uploaded.",
   "type": "module",
   "bin": {
@@ -27,9 +27,11 @@
   "keywords": [
     "claude-code",
     "codex",
+    "cursor",
     "agents-md",
     "claude-md",
     "mcp",
+    "mcp-server",
     "secrets",
     "lint",
     "cli",
