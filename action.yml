@@ -1,0 +1,49 @@
+name: RepoRefit
+description: Check AI coding project files (instructions, secrets, MCP, dependencies, structure, deploy setup) on your own runner. Nothing is uploaded.
+author: RepoRefit
+branding:
+  icon: check-square
+  color: blue
+inputs:
+  path:
+    description: Folder to check, relative to the repository root.
+    default: '.'
+  tool:
+    description: "all, tokens, markdown, secrets, dependencies, mcp, agent-rules, duplicates, architecture or deploy"
+    default: all
+  fail-on:
+    description: Fail the step when a finding is at least this severe (high, medium, low or none).
+    default: high
+  lang:
+    description: Report language (en, ko, ja, zh-Hans).
+    default: en
+  badge:
+    description: Optional path (relative to the repository root) to write a README badge SVG.
+    default: ''
+  ignore:
+    description: Extra ignore patterns (gitignore syntax), one per line or comma-separated. The root .gitignore and .reporefitignore are always applied.
+    default: ''
+outputs:
+  findings:
+    description: Number of findings.
+  high:
+    description: High-severity findings.
+  medium:
+    description: Medium-severity findings.
+  low:
+    description: Low-severity findings.
+  passed:
+    description: Checks that passed.
+  evaluated:
+    description: Checks that produced a result.
+  partial:
+    description: true when part of the project could not be read (the result covers only what was read).
+  fix-plan:
+    description: Path of the AI fix plan (Markdown) written on the runner.
+  report-md:
+    description: Path of the Markdown report written on the runner.
+  report-json:
+    description: Path of the JSON report written on the runner.
+runs:
+  using: node24
+  main: dist/action.mjs

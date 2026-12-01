@@ -1,0 +1,38 @@
+{
+  "name": "reporefit",
+  "version": "0.1.0",
+  "description": "Check AI coding projects (instructions, tokens, secrets, MCP, dependencies, structure, deploy setup) on your own machine. Nothing is uploaded.",
+  "type": "module",
+  "bin": {
+    "reporefit": "dist/reporefit.mjs"
+  },
+  "files": [
+    "dist/reporefit.mjs",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "homepage": "https://reporefit.com/en/cli/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/reporefit/action.git"
+  },
+  "bugs": {
+    "url": "https://github.com/reporefit/action/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "agents-md",
+    "claude-md",
+    "mcp",
+    "secrets",
+    "lint",
+    "cli",
+    "github-action"
+  ]
+}
