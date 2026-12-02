@@ -1,6 +1,6 @@
 {
   "name": "reporefit",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Check AI coding projects (instructions, tokens, secrets, MCP, dependencies, structure, deploy setup) on your own machine. Nothing is uploaded.",
   "type": "module",
   "bin": {
@@ -25,8 +25,8 @@
     "url": "https://github.com/reporefit/action/issues"
   },
   "reporefit": {
-    "engine": "0.4.2",
-    "rules": "2026.12.8",
+    "engine": "0.4.3",
+    "rules": "2026.12.9",
     "schema": "0.3.0"
   },
   "keywords": [
