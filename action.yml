@@ -32,6 +32,8 @@ outputs:
     description: Medium-severity findings.
   low:
     description: Low-severity findings.
+  info:
+    description: Informational findings (counted in findings, never fail the step).
   passed:
     description: Checks that passed.
   evaluated:

@@ -10,7 +10,7 @@ import { dirname as dirname2, join as join4 } from "node:path";
 
 // ../core/src/types.ts
 var SCHEMA_VERSION = "0.3.0";
-var ENGINE_VERSION = "0.4.1";
+var ENGINE_VERSION = "0.4.2";
 var RULESET_VERSION = "2026.12.8";
 
 // ../core/src/input/limits.ts
@@ -7990,10 +7990,11 @@ var PROFILES = {
   },
   cursor: {
     platform: "cursor",
-    profileVersion: "cursor-agents-window-rules@2026-12-01",
-    reviewedAt: "2026-12-01",
-    // cursor.com/docs moved permanently to docs.grok.com/build on the review date.
-    sourceUrls: ["https://docs.grok.com/build/agents-window/rules"],
+    profileVersion: "cursor-agents-window-rules@2026-12-02",
+    reviewedAt: "2026-12-02",
+    // Cursor's own rules page. On 2026-12-02 it answers 308 Permanent Redirect to
+    // docs.grok.com/build/agents-window/rules ("Rules"), the page the rules below were read from.
+    sourceUrls: ["https://cursor.com/docs/context/rules"],
     // "@file" in a rule only points at the file; it does not insert its content.
     maxImportDepth: null,
     maxCombinedBytes: null,
@@ -9792,6 +9793,7 @@ function duplicatePreviews(docs, findings, instructionPaths) {
 }
 
 // ../core/src/scan.ts
+var OTHER_DOCS_BUDGET = 8 * 1024 * 1024;
 var ScanCancelledError = class extends Error {
   constructor() {
     super("cancelled");
@@ -9881,7 +9883,11 @@ async function scanOnce(adapter, ctx) {
     instruction: contextPaths,
     ignored: gitignoreMatcher(docs.find((d) => d.path === ".gitignore")?.text ?? null)
   });
-  ctx.onInstructionTexts?.(agentDocs.filter((d) => contextPaths.has(d.path)).map((d) => ({ path: d.path, text: d.text })));
+  if (ctx.onInstructionTexts) {
+    let budget = OTHER_DOCS_BUDGET;
+    const others = mdDocs.filter((d) => !contextPaths.has(d.path) && (budget -= d.text.length) >= 0);
+    ctx.onInstructionTexts([...agentDocs.filter((d) => contextPaths.has(d.path)), ...others].map((d) => ({ path: d.path, text: d.text })));
+  }
   const md002 = checkDuplicates(mdDocs, eligibleMd, mdPartial, MD002_MIN_CHARS, contextPaths);
   const deps = extractDependencies(docs);
   const dup = checkDuplicateCode(docs);
@@ -11032,7 +11038,7 @@ var zhT = {
 // ../core/src/i18n/messages-cli.ts
 var enC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 {read} files read of {listed} listed \xB7 {seconds}s",
-  "cli.summary": "{findings} findings (high {high}, medium {medium}, low {low}) \xB7 {passed}/{evaluated} checks passed",
+  "cli.summary": "{findings} findings (high {high}, medium {medium}, low {low}, info {info}) \xB7 {passed}/{evaluated} checks passed",
   "cli.partial": "Partial scan: {reasons}",
   "cli.partialUnknown": "some files were not read.",
   "cli.symlinks": "Skipped {count} symbolic links (never followed).",
@@ -11086,11 +11092,24 @@ var enC = {
   "cli.keep.unknown.partial": "partial scan",
   "cli.keep.unknown.unread": "unread files",
   "cli.keep.mandatory": "mandatory",
-  "cli.keep.more": "\u2026 {count} more"
+  "cli.keep.more": "\u2026 {count} more",
+  "cli.keep.scope": "Checks the rules in the instruction files each agent loads at /. Other documents are checked below; code blocks, HTML and images are not compared.",
+  "cli.keep.notVerified": "Not compared in these files: {code} code blocks, {html} HTML blocks, {images} images.",
+  "cli.docs.title": "Requirements in other documents (README, docs/ and other Markdown no agent loads):",
+  "cli.docs.none": "None of the {documents} other documents was removed or changed.",
+  "cli.docs.line": "{removed} removed and {changed} changed of {documents} documents: {units} requirement units (numbers, obligations, pass/fail criteria, conditions, security, environment), kept {kept}, probably the same {estimated}, review {review} (fixed tokens changed {fixed}), possible losses {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "no loss found in the compared text (this does not prove the meaning is kept)",
+  "cli.docs.verdict.estimated": "no loss found; reworded units look the same (estimate), read them once",
+  "cli.docs.verdict.review": "review these units in the revised copy",
+  "cli.docs.notVerified": "Not verified: {code} code blocks, {html} HTML blocks, {images} images and {documents} documents over the size limit; meaning spread over several sentences is not checked.",
+  "cli.docs.scopeNote": "Requirement-like units of removed or changed Markdown documents that no agent loads, matched against every Markdown file of the revised copy. Code blocks, images and meaning across sentences are not verified.",
+  "cli.links.title": "Links the edit broke (they resolved in the original):",
+  "cli.docs.removed": "{path} (removed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}",
+  "cli.docs.changed": "{path} (changed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}"
 };
 var koC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \uD30C\uC77C {listed}\uAC1C \uC911 {read}\uAC1C \uC77D\uC74C \xB7 {seconds}\uCD08",
-  "cli.summary": "\uBC1C\uACAC {findings}\uAC74(\uB192\uC74C {high}, \uC911\uAC04 {medium}, \uB0AE\uC74C {low}) \xB7 \uAC80\uC0AC {evaluated}\uAC1C \uC911 {passed}\uAC1C \uD1B5\uACFC",
+  "cli.summary": "\uBC1C\uACAC {findings}\uAC74(\uB192\uC74C {high}, \uC911\uAC04 {medium}, \uB0AE\uC74C {low}, \uC815\uBCF4 {info}) \xB7 \uAC80\uC0AC {evaluated}\uAC1C \uC911 {passed}\uAC1C \uD1B5\uACFC",
   "cli.partial": "\uBD80\uBD84 \uAC80\uC0AC: {reasons}",
   "cli.partialUnknown": "\uC77C\uBD80 \uD30C\uC77C\uC744 \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "cli.symlinks": "\uC2EC\uBCFC\uB9AD \uB9C1\uD06C {count}\uAC1C\uB294 \uB530\uB77C\uAC00\uC9C0 \uC54A\uACE0 \uAC74\uB108\uB6F0\uC5C8\uC2B5\uB2C8\uB2E4.",
@@ -11144,11 +11163,24 @@ var koC = {
   "cli.keep.unknown.partial": "\uBD80\uBD84 \uAC80\uC0AC",
   "cli.keep.unknown.unread": "\uC77D\uC9C0 \uBABB\uD55C \uD30C\uC77C",
   "cli.keep.mandatory": "\uD544\uC218",
-  "cli.keep.more": "\u2026 {count}\uAC1C \uB354"
+  "cli.keep.more": "\u2026 {count}\uAC1C \uB354",
+  "cli.keep.scope": "\uC5D0\uC774\uC804\uD2B8\uB9C8\uB2E4 /\uC5D0\uC11C \uC77D\uB294 \uC9C0\uC2DC \uD30C\uC77C\uC758 \uADDC\uCE59\uC744 \uBD05\uB2C8\uB2E4. \uB2E4\uB978 \uBB38\uC11C\uB294 \uC544\uB798\uC5D0\uC11C \uB530\uB85C \uBCF4\uACE0, \uCF54\uB4DC \uBE14\uB85D\xB7HTML\xB7\uC774\uBBF8\uC9C0\uB294 \uBE44\uAD50\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.keep.notVerified": "\uC774 \uD30C\uC77C\uC5D0\uC11C \uBE44\uAD50\uD558\uC9C0 \uC54A\uC740 \uAC83: \uCF54\uB4DC \uBE14\uB85D {code}\uAC1C, HTML \uBE14\uB85D {html}\uAC1C, \uC774\uBBF8\uC9C0 {images}\uAC1C.",
+  "cli.docs.title": "\uB2E4\uB978 \uBB38\uC11C\uC758 \uC694\uAD6C\uC0AC\uD56D(README, docs/ \uB4F1 \uC5D0\uC774\uC804\uD2B8\uAC00 \uC77D\uC9C0 \uC54A\uB294 Markdown):",
+  "cli.docs.none": "\uB2E4\uB978 \uBB38\uC11C {documents}\uAC1C \uC911 \uC9C0\uC6B0\uAC70\uB098 \uBC14\uAFBC \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
+  "cli.docs.line": "\uBB38\uC11C {documents}\uAC1C \uC911 {removed}\uAC1C \uC0AD\uC81C, {changed}\uAC1C \uBCC0\uACBD: \uC694\uAD6C\uC0AC\uD56D \uB2E8\uC704 {units}\uAC1C(\uC218\uCE58, \uC758\uBB34, \uD569\uACA9\xB7\uC2E4\uD328 \uAE30\uC900, \uC870\uAC74, \uBCF4\uC548, \uD658\uACBD), \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}(\uACE0\uC815 \uD1A0\uD070 \uBCC0\uACBD {fixed}), \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\uBE44\uAD50\uD55C \uBB38\uC7A5\uC5D0\uC11C \uC783\uC740 \uAC83 \uC5C6\uC74C(\uC758\uBBF8 \uBCF4\uC874\uC744 \uC99D\uBA85\uD558\uC9C0\uB294 \uC54A\uC74C)",
+  "cli.docs.verdict.estimated": "\uC783\uC740 \uAC83 \uC5C6\uC74C. \uBC14\uAFD4 \uC4F4 \uB2E8\uC704\uB294 \uAC19\uC544 \uBCF4\uC774\uB2C8(\uCD94\uC815) \uD55C \uBC88 \uC77D\uC5B4 \uBCF4\uC138\uC694",
+  "cli.docs.verdict.review": "\uC218\uC815\uBCF8\uC5D0\uC11C \uC774 \uB2E8\uC704\uB4E4\uC744 \uAC80\uD1A0\uD558\uC138\uC694",
+  "cli.docs.notVerified": "\uAC80\uC99D\uD558\uC9C0 \uC54A\uC74C: \uCF54\uB4DC \uBE14\uB85D {code}\uAC1C, HTML \uBE14\uB85D {html}\uAC1C, \uC774\uBBF8\uC9C0 {images}\uAC1C, \uD06C\uAE30 \uD55C\uB3C4\uB97C \uB118\uC740 \uBB38\uC11C {documents}\uAC1C. \uC5EC\uB7EC \uBB38\uC7A5\uC5D0 \uAC78\uCE5C \uC758\uBBF8\uB294 \uD655\uC778\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.docs.scopeNote": "\uC5D0\uC774\uC804\uD2B8\uAC00 \uC77D\uC9C0 \uC54A\uB294 Markdown \uBB38\uC11C \uC911 \uC9C0\uC6B0\uAC70\uB098 \uBC14\uAFBC \uBB38\uC11C\uC758 \uC694\uAD6C\uC0AC\uD56D \uB2E8\uC704\uB97C \uC218\uC815\uBCF8\uC758 \uBAA8\uB4E0 Markdown \uD30C\uC77C\uACFC \uB9DE\uCDB0 \uBD05\uB2C8\uB2E4. \uCF54\uB4DC \uBE14\uB85D, \uC774\uBBF8\uC9C0, \uC5EC\uB7EC \uBB38\uC7A5\uC5D0 \uAC78\uCE5C \uC758\uBBF8\uB294 \uAC80\uC99D\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.links.title": "\uC218\uC815\uC73C\uB85C \uAE68\uC9C4 \uB9C1\uD06C(\uC6D0\uBCF8\uC5D0\uC11C\uB294 \uC5F4\uB838\uB358 \uB9C1\uD06C):",
+  "cli.docs.removed": "{path}(\uC0AD\uC81C): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}",
+  "cli.docs.changed": "{path}(\uBCC0\uACBD): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}"
 };
 var jaC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 {listed} \u4EF6\u4E2D {read} \u4EF6\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u8AAD\u307F\u8FBC\u307F \xB7 {seconds} \u79D2",
-  "cli.summary": "\u691C\u51FA {findings} \u4EF6(\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}) \xB7 \u691C\u67FB {evaluated} \u4EF6\u4E2D {passed} \u4EF6\u5408\u683C",
+  "cli.summary": "\u691C\u51FA {findings} \u4EF6(\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\u3001\u60C5\u5831 {info}) \xB7 \u691C\u67FB {evaluated} \u4EF6\u4E2D {passed} \u4EF6\u5408\u683C",
   "cli.partial": "\u90E8\u5206\u7684\u306A\u691C\u67FB: {reasons}",
   "cli.partialUnknown": "\u4E00\u90E8\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u8AAD\u3081\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "cli.symlinks": "\u30B7\u30F3\u30DC\u30EA\u30C3\u30AF\u30EA\u30F3\u30AF {count} \u4EF6\u306F\u305F\u3069\u3089\u305A\u306B\u30B9\u30AD\u30C3\u30D7\u3057\u307E\u3057\u305F\u3002",
@@ -11202,11 +11234,24 @@ var jaC = {
   "cli.keep.unknown.partial": "\u90E8\u5206\u7684\u306A\u691C\u67FB",
   "cli.keep.unknown.unread": "\u8AAD\u3081\u306A\u3044\u30D5\u30A1\u30A4\u30EB",
   "cli.keep.mandatory": "\u5FC5\u9808",
-  "cli.keep.more": "\u2026 \u307B\u304B {count} \u4EF6"
+  "cli.keep.more": "\u2026 \u307B\u304B {count} \u4EF6",
+  "cli.keep.scope": "\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u3054\u3068\u306B / \u3067\u8AAD\u3080\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306E\u30EB\u30FC\u30EB\u3092\u78BA\u8A8D\u3057\u307E\u3059\u3002\u307B\u304B\u306E\u6587\u66F8\u306F\u4E0B\u3067\u78BA\u8A8D\u3057\u3001\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF\u30FBHTML\u30FB\u753B\u50CF\u306F\u6BD4\u8F03\u3057\u307E\u305B\u3093\u3002",
+  "cli.keep.notVerified": "\u3053\u308C\u3089\u306E\u30D5\u30A1\u30A4\u30EB\u3067\u6BD4\u8F03\u3057\u3066\u3044\u306A\u3044\u3082\u306E: \u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF {code} \u4EF6\u3001HTML \u30D6\u30ED\u30C3\u30AF {html} \u4EF6\u3001\u753B\u50CF {images} \u4EF6\u3002",
+  "cli.docs.title": "\u307B\u304B\u306E\u6587\u66F8\u306E\u8981\u4EF6(README\u3001docs/ \u306A\u3069\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u304C\u8AAD\u307E\u306A\u3044 Markdown):",
+  "cli.docs.none": "\u307B\u304B\u306E\u6587\u66F8 {documents} \u4EF6\u306E\u3046\u3061\u3001\u524A\u9664\u30FB\u5909\u66F4\u3055\u308C\u305F\u6587\u66F8\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
+  "cli.docs.line": "\u6587\u66F8 {documents} \u4EF6\u4E2D {removed} \u4EF6\u524A\u9664\u3001{changed} \u4EF6\u5909\u66F4: \u8981\u4EF6\u306E\u5358\u4F4D {units} \u4EF6(\u6570\u5024\u3001\u7FA9\u52D9\u3001\u5408\u5426\u57FA\u6E96\u3001\u6761\u4EF6\u3001\u30BB\u30AD\u30E5\u30EA\u30C6\u30A3\u3001\u74B0\u5883)\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}(\u56FA\u5B9A\u30C8\u30FC\u30AF\u30F3\u5909\u66F4 {fixed})\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\u6BD4\u8F03\u3057\u305F\u6587\u3067\u306F\u5931\u308F\u308C\u305F\u3082\u306E\u306F\u3042\u308A\u307E\u305B\u3093(\u610F\u5473\u306E\u4FDD\u6301\u3092\u8A3C\u660E\u3059\u308B\u3082\u306E\u3067\u306F\u3042\u308A\u307E\u305B\u3093)",
+  "cli.docs.verdict.estimated": "\u5931\u308F\u308C\u305F\u3082\u306E\u306F\u3042\u308A\u307E\u305B\u3093\u3002\u8A00\u3044\u63DB\u3048\u305F\u5358\u4F4D\u306F\u540C\u3058\u306B\u898B\u3048\u307E\u3059(\u63A8\u5B9A)\u3002\u4E00\u5EA6\u8AAD\u3093\u3067\u304F\u3060\u3055\u3044",
+  "cli.docs.verdict.review": "\u4FEE\u6B63\u7248\u3067\u3053\u308C\u3089\u306E\u5358\u4F4D\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044",
+  "cli.docs.notVerified": "\u672A\u691C\u8A3C: \u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF {code} \u4EF6\u3001HTML \u30D6\u30ED\u30C3\u30AF {html} \u4EF6\u3001\u753B\u50CF {images} \u4EF6\u3001\u30B5\u30A4\u30BA\u4E0A\u9650\u3092\u8D85\u3048\u305F\u6587\u66F8 {documents} \u4EF6\u3002\u8907\u6570\u306E\u6587\u306B\u307E\u305F\u304C\u308B\u610F\u5473\u306F\u78BA\u8A8D\u3057\u307E\u305B\u3093\u3002",
+  "cli.docs.scopeNote": "\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u304C\u8AAD\u307E\u306A\u3044 Markdown \u6587\u66F8\u306E\u3046\u3061\u3001\u524A\u9664\u30FB\u5909\u66F4\u3055\u308C\u305F\u6587\u66F8\u306E\u8981\u4EF6\u306E\u5358\u4F4D\u3092\u3001\u4FEE\u6B63\u7248\u306E\u3059\u3079\u3066\u306E Markdown \u30D5\u30A1\u30A4\u30EB\u3068\u7167\u5408\u3057\u307E\u3059\u3002\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF\u3001\u753B\u50CF\u3001\u8907\u6570\u306E\u6587\u306B\u307E\u305F\u304C\u308B\u610F\u5473\u306F\u691C\u8A3C\u3057\u307E\u305B\u3093\u3002",
+  "cli.links.title": "\u4FEE\u6B63\u3067\u58CA\u308C\u305F\u30EA\u30F3\u30AF(\u5143\u306E\u7248\u3067\u306F\u958B\u3051\u305F\u3082\u306E):",
+  "cli.docs.removed": "{path}(\u524A\u9664): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}",
+  "cli.docs.changed": "{path}(\u5909\u66F4): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}"
 };
 var zhC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \u5DF2\u8BFB\u53D6 {listed} \u4E2A\u6587\u4EF6\u4E2D\u7684 {read} \u4E2A \xB7 {seconds} \u79D2",
-  "cli.summary": "\u53D1\u73B0 {findings} \u9879\uFF08\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\uFF09\xB7 {evaluated} \u9879\u68C0\u67E5\u4E2D {passed} \u9879\u901A\u8FC7",
+  "cli.summary": "\u53D1\u73B0 {findings} \u9879\uFF08\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\u3001\u4FE1\u606F {info}\uFF09\xB7 {evaluated} \u9879\u68C0\u67E5\u4E2D {passed} \u9879\u901A\u8FC7",
   "cli.partial": "\u90E8\u5206\u68C0\u67E5\uFF1A{reasons}",
   "cli.partialUnknown": "\u6709\u4E9B\u6587\u4EF6\u672A\u80FD\u8BFB\u53D6\u3002",
   "cli.symlinks": "\u5DF2\u8DF3\u8FC7 {count} \u4E2A\u7B26\u53F7\u94FE\u63A5\uFF08\u4ECE\u4E0D\u8DDF\u968F\uFF09\u3002",
@@ -11260,7 +11305,20 @@ var zhC = {
   "cli.keep.unknown.partial": "\u90E8\u5206\u68C0\u67E5",
   "cli.keep.unknown.unread": "\u672A\u8BFB\u53D6\u7684\u6587\u4EF6",
   "cli.keep.mandatory": "\u5FC5\u987B",
-  "cli.keep.more": "\u2026 \u8FD8\u6709 {count} \u9879"
+  "cli.keep.more": "\u2026 \u8FD8\u6709 {count} \u9879",
+  "cli.keep.scope": "\u68C0\u67E5\u6BCF\u4E2A\u4EE3\u7406\u5728 / \u8BFB\u53D6\u7684\u6307\u4EE4\u6587\u4EF6\u4E2D\u7684\u89C4\u5219\u3002\u5176\u4ED6\u6587\u6863\u5728\u4E0B\u9762\u5355\u72EC\u68C0\u67E5\uFF1B\u4E0D\u6BD4\u8F83\u4EE3\u7801\u5757\u3001HTML \u548C\u56FE\u7247\u3002",
+  "cli.keep.notVerified": "\u8FD9\u4E9B\u6587\u4EF6\u4E2D\u672A\u6BD4\u8F83\u7684\u5185\u5BB9\uFF1A\u4EE3\u7801\u5757 {code} \u4E2A\u3001HTML \u5757 {html} \u4E2A\u3001\u56FE\u7247 {images} \u4E2A\u3002",
+  "cli.docs.title": "\u5176\u4ED6\u6587\u6863\u4E2D\u7684\u8981\u6C42\uFF08README\u3001docs/ \u7B49\u4EE3\u7406\u4E0D\u8BFB\u53D6\u7684 Markdown\uFF09\uFF1A",
+  "cli.docs.none": "{documents} \u4E2A\u5176\u4ED6\u6587\u6863\u4E2D\u6CA1\u6709\u88AB\u5220\u9664\u6216\u4FEE\u6539\u7684\u6587\u6863\u3002",
+  "cli.docs.line": "{documents} \u4E2A\u6587\u6863\u4E2D\u5220\u9664 {removed} \u4E2A\u3001\u4FEE\u6539 {changed} \u4E2A\uFF1A\u8981\u6C42\u5355\u5143 {units} \u4E2A\uFF08\u6570\u503C\u3001\u4E49\u52A1\u3001\u901A\u8FC7/\u5931\u8D25\u6807\u51C6\u3001\u6761\u4EF6\u3001\u5B89\u5168\u3001\u73AF\u5883\uFF09\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF08\u56FA\u5B9A\u8BCD\u53D8\u5316 {fixed}\uFF09\uFF0C\u53EF\u80FD\u4E22\u5931 {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\u6BD4\u8F83\u7684\u6587\u5B57\u4E2D\u6CA1\u6709\u53D1\u73B0\u4E22\u5931\uFF08\u8FD9\u4E0D\u80FD\u8BC1\u660E\u542B\u4E49\u88AB\u4FDD\u7559\uFF09",
+  "cli.docs.verdict.estimated": "\u6CA1\u6709\u53D1\u73B0\u4E22\u5931\uFF1B\u6539\u5199\u7684\u5355\u5143\u770B\u4F3C\u76F8\u540C\uFF08\u4F30\u8BA1\uFF09\uFF0C\u8BF7\u8BFB\u4E00\u904D",
+  "cli.docs.verdict.review": "\u8BF7\u5728\u4FEE\u6539\u7248\u4E2D\u590D\u6838\u8FD9\u4E9B\u5355\u5143",
+  "cli.docs.notVerified": "\u672A\u9A8C\u8BC1\uFF1A\u4EE3\u7801\u5757 {code} \u4E2A\u3001HTML \u5757 {html} \u4E2A\u3001\u56FE\u7247 {images} \u4E2A\u3001\u8D85\u8FC7\u5927\u5C0F\u4E0A\u9650\u7684\u6587\u6863 {documents} \u4E2A\uFF1B\u4E0D\u68C0\u67E5\u8DE8\u591A\u4E2A\u53E5\u5B50\u7684\u542B\u4E49\u3002",
+  "cli.docs.scopeNote": "\u628A\u4EE3\u7406\u4E0D\u8BFB\u53D6\u7684 Markdown \u6587\u6863\u4E2D\u88AB\u5220\u9664\u6216\u4FEE\u6539\u7684\u6587\u6863\u7684\u8981\u6C42\u5355\u5143\uFF0C\u4E0E\u4FEE\u6539\u7248\u7684\u6240\u6709 Markdown \u6587\u4EF6\u8FDB\u884C\u6BD4\u5BF9\u3002\u4E0D\u9A8C\u8BC1\u4EE3\u7801\u5757\u3001\u56FE\u7247\u548C\u8DE8\u53E5\u5B50\u7684\u542B\u4E49\u3002",
+  "cli.links.title": "\u8FD9\u6B21\u4FEE\u6539\u5F04\u574F\u7684\u94FE\u63A5\uFF08\u5728\u539F\u7248\u4E2D\u53EF\u4EE5\u6253\u5F00\uFF09\uFF1A",
+  "cli.docs.removed": "{path}\uFF08\u5220\u9664\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}",
+  "cli.docs.changed": "{path}\uFF08\u4FEE\u6539\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}"
 };
 
 // ../core/src/i18n/messages.ts
@@ -11644,6 +11702,37 @@ function toLocale(code2) {
   return null;
 }
 
+// ../core/src/results.ts
+function allToolsSummary(report, tools) {
+  const verdict = report.rules.filter((r) => r.ruleId !== "INV-001" && r.status !== "skipped" && r.status !== "error");
+  const rulesPassed = verdict.filter((r) => r.status === "pass").length;
+  return {
+    rulesEvaluated: verdict.length,
+    rulesPassed,
+    passPercent: verdict.length ? Math.round(rulesPassed / verdict.length * 100) : null,
+    tools: tools.map((t2) => {
+      const rs = report.rules.filter((r) => t2.rules.includes(r.ruleId));
+      const findings = rs.reduce((n, r) => n + r.findings.length, 0);
+      const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
+      const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
+      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
+      return { tool: t2.id, status, findings, high };
+    })
+  };
+}
+function severityCounts(findings) {
+  const c = { total: findings.length, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
+  for (const f of findings) {
+    if (f.severity === "high" || f.severity === "medium" || f.severity === "low" || f.severity === "info") c[f.severity]++;
+    else c.unknown++;
+  }
+  return c;
+}
+function severityParts(c) {
+  const parts = [["high", c.high], ["medium", c.medium], ["low", c.low], ["info", c.info]];
+  return c.unknown ? [...parts, ["unknown", c.unknown]] : parts;
+}
+
 // ../core/src/report/rule-docs.ts
 var PUBLIC_SITE = "https://reporefit.com";
 function ruleDocUrl(locale, ruleId) {
@@ -11766,6 +11855,7 @@ function renderMarkdownReport(report, locale) {
   out.push(`| ${t(locale, "report.partial")} | ${yn(c.partial)} |`, "");
   const findings = report.rules.flatMap((r) => r.findings);
   out.push(`## ${t(locale, "report.findings")} (${findings.length})`, "");
+  if (findings.length) out.push(severityParts(severityCounts(findings)).map(([s, n]) => `${t(locale, `severity.${s}`)} ${n}`).join(" \xB7 "), "");
   if (findings.length === 0) out.push(t(locale, "report.noFindings"), "");
   findings.forEach((f, i) => out.push(findingBlock(locale, f, i + 1)));
   const unverified = report.rules.flatMap((r) => r.unverified);
@@ -11809,19 +11899,6 @@ function renderJsonReport(report) {
 // ../core/src/report/fix-plan.ts
 var ORDER = { high: 0, medium: 1, low: 2, info: 3, unknown: 4 };
 var CONFIDENCE = { high: 0, medium: 1, low: 2 };
-function fenced2(text3) {
-  const runs = text3.match(/`{3,}/g) ?? [];
-  const longest = runs.reduce((m, r) => Math.max(m, r.length), 2);
-  const fence = "`".repeat(longest + 1);
-  return `${fence}text
-${text3}
-${fence}`;
-}
-function msg2(locale, key, params) {
-  const safe = {};
-  for (const [k, v] of Object.entries(params)) safe[k] = typeof v === "string" ? code(v) : v;
-  return t(locale, key, safe).replace(/"(`[^`]*`+)"/g, "$1");
-}
 var where = (locale, f) => f.line ? code(`${f.path}:${f.line}`) : f.path === "." ? t(locale, "report.project") : code(f.path);
 function fixPlanTasks(report) {
   return report.rules.flatMap((r) => r.findings).slice().sort(
@@ -11841,13 +11918,13 @@ function renderFixPlan(report, locale) {
   if (tasks.length === 0) out.push(t(locale, "fixplan.none"), "");
   tasks.forEach((f, i) => {
     out.push(`### ${i + 1}. ${f.ruleId} \xB7 ${t(locale, `severity.${f.severity}`)} \xB7 ${t(locale, `rule.${f.ruleId}`)}`, "");
-    out.push(`- ${t(locale, "fixplan.problem")}: ${msg2(locale, f.messageKey, f.params)}`);
+    out.push(`- ${t(locale, "fixplan.problem")}: ${msg(locale, f.messageKey, f.params)}`);
     out.push(`- ${t(locale, "fixplan.target")}: ${where(locale, f.location)}${f.related?.length ? ` (${t(locale, "report.related")}: ${f.related.map((r) => where(locale, r)).join(", ")})` : ""}`);
-    out.push(`- ${t(locale, "fixplan.change")}: ${msg2(locale, f.recommendation.messageKey, f.recommendation.params)}`);
+    out.push(`- ${t(locale, "fixplan.change")}: ${msg(locale, f.recommendation.messageKey, f.recommendation.params)}`);
     out.push(`- ${t(locale, "fixplan.keep")}`);
-    out.push(`- ${t(locale, "fixplan.verify")}: ${msg2(locale, f.verification.messageKey, f.verification.params)}`);
+    out.push(`- ${t(locale, "fixplan.verify")}: ${msg(locale, f.verification.messageKey, f.verification.params)}`);
     out.push(`- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`);
-    if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced2(f.evidence));
+    if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced(f.evidence));
     out.push("");
   });
   const unverified = report.rules.flatMap((r) => r.unverified);
@@ -11858,25 +11935,6 @@ function renderFixPlan(report, locale) {
   }
   out.push(`## ${t(locale, "fixplan.after")}`, "", t(locale, "fixplan.afterText"), "");
   return out.join("\n");
-}
-
-// ../core/src/results.ts
-function allToolsSummary(report, tools) {
-  const verdict = report.rules.filter((r) => r.ruleId !== "INV-001" && r.status !== "skipped" && r.status !== "error");
-  const rulesPassed = verdict.filter((r) => r.status === "pass").length;
-  return {
-    rulesEvaluated: verdict.length,
-    rulesPassed,
-    passPercent: verdict.length ? Math.round(rulesPassed / verdict.length * 100) : null,
-    tools: tools.map((t2) => {
-      const rs = report.rules.filter((r) => t2.rules.includes(r.ruleId));
-      const findings = rs.reduce((n, r) => n + r.findings.length, 0);
-      const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
-      const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
-      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
-      return { tool: t2.id, status, findings, high };
-    })
-  };
 }
 
 // ../core/src/tools.ts
@@ -12094,7 +12152,7 @@ async function run() {
   if (out) {
     appendFileSync(
       out,
-      [`findings=${r.findings.length}`, `high=${r.bySeverity.high}`, `medium=${r.bySeverity.medium}`, `low=${r.bySeverity.low}`, `passed=${r.passed}`, `evaluated=${r.evaluated}`, `partial=${r.report.coverage.partial}`, `fix-plan=${fixPlan}`, `report-md=${reportMd}`, `report-json=${reportJson}`].join("\n") + "\n"
+      [`findings=${r.findings.length}`, `high=${r.bySeverity.high}`, `medium=${r.bySeverity.medium}`, `low=${r.bySeverity.low}`, `info=${r.bySeverity.info}`, `passed=${r.passed}`, `evaluated=${r.evaluated}`, `partial=${r.report.coverage.partial}`, `fix-plan=${fixPlan}`, `report-md=${reportMd}`, `report-json=${reportJson}`].join("\n") + "\n"
     );
   }
   process.stdout.write(`RepoRefit: ${r.findings.length} findings, ${r.passed}/${r.evaluated} checks passed (fail-on: ${failOn})

@@ -11,7 +11,7 @@ import { dirname as dirname2, join as join4, resolve as resolve3 } from "node:pa
 
 // ../core/src/types.ts
 var SCHEMA_VERSION = "0.3.0";
-var ENGINE_VERSION = "0.4.1";
+var ENGINE_VERSION = "0.4.2";
 var RULESET_VERSION = "2026.12.8";
 
 // ../core/src/input/limits.ts
@@ -7991,10 +7991,11 @@ var PROFILES = {
   },
   cursor: {
     platform: "cursor",
-    profileVersion: "cursor-agents-window-rules@2026-12-01",
-    reviewedAt: "2026-12-01",
-    // cursor.com/docs moved permanently to docs.grok.com/build on the review date.
-    sourceUrls: ["https://docs.grok.com/build/agents-window/rules"],
+    profileVersion: "cursor-agents-window-rules@2026-12-02",
+    reviewedAt: "2026-12-02",
+    // Cursor's own rules page. On 2026-12-02 it answers 308 Permanent Redirect to
+    // docs.grok.com/build/agents-window/rules ("Rules"), the page the rules below were read from.
+    sourceUrls: ["https://cursor.com/docs/context/rules"],
     // "@file" in a rule only points at the file; it does not insert its content.
     maxImportDepth: null,
     maxCombinedBytes: null,
@@ -9805,6 +9806,7 @@ function measurableContext(report, platform, folder2) {
 }
 
 // ../core/src/scan.ts
+var OTHER_DOCS_BUDGET = 8 * 1024 * 1024;
 var ScanCancelledError = class extends Error {
   constructor() {
     super("cancelled");
@@ -9894,7 +9896,11 @@ async function scanOnce(adapter, ctx) {
     instruction: contextPaths,
     ignored: gitignoreMatcher(docs.find((d) => d.path === ".gitignore")?.text ?? null)
   });
-  ctx.onInstructionTexts?.(agentDocs.filter((d) => contextPaths.has(d.path)).map((d) => ({ path: d.path, text: d.text })));
+  if (ctx.onInstructionTexts) {
+    let budget = OTHER_DOCS_BUDGET;
+    const others = mdDocs.filter((d) => !contextPaths.has(d.path) && (budget -= d.text.length) >= 0);
+    ctx.onInstructionTexts([...agentDocs.filter((d) => contextPaths.has(d.path)), ...others].map((d) => ({ path: d.path, text: d.text })));
+  }
   const md002 = checkDuplicates(mdDocs, eligibleMd, mdPartial, MD002_MIN_CHARS, contextPaths);
   const deps = extractDependencies(docs);
   const dup = checkDuplicateCode(docs);
@@ -11045,7 +11051,7 @@ var zhT = {
 // ../core/src/i18n/messages-cli.ts
 var enC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 {read} files read of {listed} listed \xB7 {seconds}s",
-  "cli.summary": "{findings} findings (high {high}, medium {medium}, low {low}) \xB7 {passed}/{evaluated} checks passed",
+  "cli.summary": "{findings} findings (high {high}, medium {medium}, low {low}, info {info}) \xB7 {passed}/{evaluated} checks passed",
   "cli.partial": "Partial scan: {reasons}",
   "cli.partialUnknown": "some files were not read.",
   "cli.symlinks": "Skipped {count} symbolic links (never followed).",
@@ -11099,11 +11105,24 @@ var enC = {
   "cli.keep.unknown.partial": "partial scan",
   "cli.keep.unknown.unread": "unread files",
   "cli.keep.mandatory": "mandatory",
-  "cli.keep.more": "\u2026 {count} more"
+  "cli.keep.more": "\u2026 {count} more",
+  "cli.keep.scope": "Checks the rules in the instruction files each agent loads at /. Other documents are checked below; code blocks, HTML and images are not compared.",
+  "cli.keep.notVerified": "Not compared in these files: {code} code blocks, {html} HTML blocks, {images} images.",
+  "cli.docs.title": "Requirements in other documents (README, docs/ and other Markdown no agent loads):",
+  "cli.docs.none": "None of the {documents} other documents was removed or changed.",
+  "cli.docs.line": "{removed} removed and {changed} changed of {documents} documents: {units} requirement units (numbers, obligations, pass/fail criteria, conditions, security, environment), kept {kept}, probably the same {estimated}, review {review} (fixed tokens changed {fixed}), possible losses {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "no loss found in the compared text (this does not prove the meaning is kept)",
+  "cli.docs.verdict.estimated": "no loss found; reworded units look the same (estimate), read them once",
+  "cli.docs.verdict.review": "review these units in the revised copy",
+  "cli.docs.notVerified": "Not verified: {code} code blocks, {html} HTML blocks, {images} images and {documents} documents over the size limit; meaning spread over several sentences is not checked.",
+  "cli.docs.scopeNote": "Requirement-like units of removed or changed Markdown documents that no agent loads, matched against every Markdown file of the revised copy. Code blocks, images and meaning across sentences are not verified.",
+  "cli.links.title": "Links the edit broke (they resolved in the original):",
+  "cli.docs.removed": "{path} (removed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}",
+  "cli.docs.changed": "{path} (changed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}"
 };
 var koC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \uD30C\uC77C {listed}\uAC1C \uC911 {read}\uAC1C \uC77D\uC74C \xB7 {seconds}\uCD08",
-  "cli.summary": "\uBC1C\uACAC {findings}\uAC74(\uB192\uC74C {high}, \uC911\uAC04 {medium}, \uB0AE\uC74C {low}) \xB7 \uAC80\uC0AC {evaluated}\uAC1C \uC911 {passed}\uAC1C \uD1B5\uACFC",
+  "cli.summary": "\uBC1C\uACAC {findings}\uAC74(\uB192\uC74C {high}, \uC911\uAC04 {medium}, \uB0AE\uC74C {low}, \uC815\uBCF4 {info}) \xB7 \uAC80\uC0AC {evaluated}\uAC1C \uC911 {passed}\uAC1C \uD1B5\uACFC",
   "cli.partial": "\uBD80\uBD84 \uAC80\uC0AC: {reasons}",
   "cli.partialUnknown": "\uC77C\uBD80 \uD30C\uC77C\uC744 \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "cli.symlinks": "\uC2EC\uBCFC\uB9AD \uB9C1\uD06C {count}\uAC1C\uB294 \uB530\uB77C\uAC00\uC9C0 \uC54A\uACE0 \uAC74\uB108\uB6F0\uC5C8\uC2B5\uB2C8\uB2E4.",
@@ -11157,11 +11176,24 @@ var koC = {
   "cli.keep.unknown.partial": "\uBD80\uBD84 \uAC80\uC0AC",
   "cli.keep.unknown.unread": "\uC77D\uC9C0 \uBABB\uD55C \uD30C\uC77C",
   "cli.keep.mandatory": "\uD544\uC218",
-  "cli.keep.more": "\u2026 {count}\uAC1C \uB354"
+  "cli.keep.more": "\u2026 {count}\uAC1C \uB354",
+  "cli.keep.scope": "\uC5D0\uC774\uC804\uD2B8\uB9C8\uB2E4 /\uC5D0\uC11C \uC77D\uB294 \uC9C0\uC2DC \uD30C\uC77C\uC758 \uADDC\uCE59\uC744 \uBD05\uB2C8\uB2E4. \uB2E4\uB978 \uBB38\uC11C\uB294 \uC544\uB798\uC5D0\uC11C \uB530\uB85C \uBCF4\uACE0, \uCF54\uB4DC \uBE14\uB85D\xB7HTML\xB7\uC774\uBBF8\uC9C0\uB294 \uBE44\uAD50\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.keep.notVerified": "\uC774 \uD30C\uC77C\uC5D0\uC11C \uBE44\uAD50\uD558\uC9C0 \uC54A\uC740 \uAC83: \uCF54\uB4DC \uBE14\uB85D {code}\uAC1C, HTML \uBE14\uB85D {html}\uAC1C, \uC774\uBBF8\uC9C0 {images}\uAC1C.",
+  "cli.docs.title": "\uB2E4\uB978 \uBB38\uC11C\uC758 \uC694\uAD6C\uC0AC\uD56D(README, docs/ \uB4F1 \uC5D0\uC774\uC804\uD2B8\uAC00 \uC77D\uC9C0 \uC54A\uB294 Markdown):",
+  "cli.docs.none": "\uB2E4\uB978 \uBB38\uC11C {documents}\uAC1C \uC911 \uC9C0\uC6B0\uAC70\uB098 \uBC14\uAFBC \uBB38\uC11C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
+  "cli.docs.line": "\uBB38\uC11C {documents}\uAC1C \uC911 {removed}\uAC1C \uC0AD\uC81C, {changed}\uAC1C \uBCC0\uACBD: \uC694\uAD6C\uC0AC\uD56D \uB2E8\uC704 {units}\uAC1C(\uC218\uCE58, \uC758\uBB34, \uD569\uACA9\xB7\uC2E4\uD328 \uAE30\uC900, \uC870\uAC74, \uBCF4\uC548, \uD658\uACBD), \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}(\uACE0\uC815 \uD1A0\uD070 \uBCC0\uACBD {fixed}), \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\uBE44\uAD50\uD55C \uBB38\uC7A5\uC5D0\uC11C \uC783\uC740 \uAC83 \uC5C6\uC74C(\uC758\uBBF8 \uBCF4\uC874\uC744 \uC99D\uBA85\uD558\uC9C0\uB294 \uC54A\uC74C)",
+  "cli.docs.verdict.estimated": "\uC783\uC740 \uAC83 \uC5C6\uC74C. \uBC14\uAFD4 \uC4F4 \uB2E8\uC704\uB294 \uAC19\uC544 \uBCF4\uC774\uB2C8(\uCD94\uC815) \uD55C \uBC88 \uC77D\uC5B4 \uBCF4\uC138\uC694",
+  "cli.docs.verdict.review": "\uC218\uC815\uBCF8\uC5D0\uC11C \uC774 \uB2E8\uC704\uB4E4\uC744 \uAC80\uD1A0\uD558\uC138\uC694",
+  "cli.docs.notVerified": "\uAC80\uC99D\uD558\uC9C0 \uC54A\uC74C: \uCF54\uB4DC \uBE14\uB85D {code}\uAC1C, HTML \uBE14\uB85D {html}\uAC1C, \uC774\uBBF8\uC9C0 {images}\uAC1C, \uD06C\uAE30 \uD55C\uB3C4\uB97C \uB118\uC740 \uBB38\uC11C {documents}\uAC1C. \uC5EC\uB7EC \uBB38\uC7A5\uC5D0 \uAC78\uCE5C \uC758\uBBF8\uB294 \uD655\uC778\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.docs.scopeNote": "\uC5D0\uC774\uC804\uD2B8\uAC00 \uC77D\uC9C0 \uC54A\uB294 Markdown \uBB38\uC11C \uC911 \uC9C0\uC6B0\uAC70\uB098 \uBC14\uAFBC \uBB38\uC11C\uC758 \uC694\uAD6C\uC0AC\uD56D \uB2E8\uC704\uB97C \uC218\uC815\uBCF8\uC758 \uBAA8\uB4E0 Markdown \uD30C\uC77C\uACFC \uB9DE\uCDB0 \uBD05\uB2C8\uB2E4. \uCF54\uB4DC \uBE14\uB85D, \uC774\uBBF8\uC9C0, \uC5EC\uB7EC \uBB38\uC7A5\uC5D0 \uAC78\uCE5C \uC758\uBBF8\uB294 \uAC80\uC99D\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "cli.links.title": "\uC218\uC815\uC73C\uB85C \uAE68\uC9C4 \uB9C1\uD06C(\uC6D0\uBCF8\uC5D0\uC11C\uB294 \uC5F4\uB838\uB358 \uB9C1\uD06C):",
+  "cli.docs.removed": "{path}(\uC0AD\uC81C): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}",
+  "cli.docs.changed": "{path}(\uBCC0\uACBD): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}"
 };
 var jaC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 {listed} \u4EF6\u4E2D {read} \u4EF6\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u8AAD\u307F\u8FBC\u307F \xB7 {seconds} \u79D2",
-  "cli.summary": "\u691C\u51FA {findings} \u4EF6(\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}) \xB7 \u691C\u67FB {evaluated} \u4EF6\u4E2D {passed} \u4EF6\u5408\u683C",
+  "cli.summary": "\u691C\u51FA {findings} \u4EF6(\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\u3001\u60C5\u5831 {info}) \xB7 \u691C\u67FB {evaluated} \u4EF6\u4E2D {passed} \u4EF6\u5408\u683C",
   "cli.partial": "\u90E8\u5206\u7684\u306A\u691C\u67FB: {reasons}",
   "cli.partialUnknown": "\u4E00\u90E8\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u8AAD\u3081\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "cli.symlinks": "\u30B7\u30F3\u30DC\u30EA\u30C3\u30AF\u30EA\u30F3\u30AF {count} \u4EF6\u306F\u305F\u3069\u3089\u305A\u306B\u30B9\u30AD\u30C3\u30D7\u3057\u307E\u3057\u305F\u3002",
@@ -11215,11 +11247,24 @@ var jaC = {
   "cli.keep.unknown.partial": "\u90E8\u5206\u7684\u306A\u691C\u67FB",
   "cli.keep.unknown.unread": "\u8AAD\u3081\u306A\u3044\u30D5\u30A1\u30A4\u30EB",
   "cli.keep.mandatory": "\u5FC5\u9808",
-  "cli.keep.more": "\u2026 \u307B\u304B {count} \u4EF6"
+  "cli.keep.more": "\u2026 \u307B\u304B {count} \u4EF6",
+  "cli.keep.scope": "\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u3054\u3068\u306B / \u3067\u8AAD\u3080\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306E\u30EB\u30FC\u30EB\u3092\u78BA\u8A8D\u3057\u307E\u3059\u3002\u307B\u304B\u306E\u6587\u66F8\u306F\u4E0B\u3067\u78BA\u8A8D\u3057\u3001\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF\u30FBHTML\u30FB\u753B\u50CF\u306F\u6BD4\u8F03\u3057\u307E\u305B\u3093\u3002",
+  "cli.keep.notVerified": "\u3053\u308C\u3089\u306E\u30D5\u30A1\u30A4\u30EB\u3067\u6BD4\u8F03\u3057\u3066\u3044\u306A\u3044\u3082\u306E: \u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF {code} \u4EF6\u3001HTML \u30D6\u30ED\u30C3\u30AF {html} \u4EF6\u3001\u753B\u50CF {images} \u4EF6\u3002",
+  "cli.docs.title": "\u307B\u304B\u306E\u6587\u66F8\u306E\u8981\u4EF6(README\u3001docs/ \u306A\u3069\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u304C\u8AAD\u307E\u306A\u3044 Markdown):",
+  "cli.docs.none": "\u307B\u304B\u306E\u6587\u66F8 {documents} \u4EF6\u306E\u3046\u3061\u3001\u524A\u9664\u30FB\u5909\u66F4\u3055\u308C\u305F\u6587\u66F8\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
+  "cli.docs.line": "\u6587\u66F8 {documents} \u4EF6\u4E2D {removed} \u4EF6\u524A\u9664\u3001{changed} \u4EF6\u5909\u66F4: \u8981\u4EF6\u306E\u5358\u4F4D {units} \u4EF6(\u6570\u5024\u3001\u7FA9\u52D9\u3001\u5408\u5426\u57FA\u6E96\u3001\u6761\u4EF6\u3001\u30BB\u30AD\u30E5\u30EA\u30C6\u30A3\u3001\u74B0\u5883)\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}(\u56FA\u5B9A\u30C8\u30FC\u30AF\u30F3\u5909\u66F4 {fixed})\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\u6BD4\u8F03\u3057\u305F\u6587\u3067\u306F\u5931\u308F\u308C\u305F\u3082\u306E\u306F\u3042\u308A\u307E\u305B\u3093(\u610F\u5473\u306E\u4FDD\u6301\u3092\u8A3C\u660E\u3059\u308B\u3082\u306E\u3067\u306F\u3042\u308A\u307E\u305B\u3093)",
+  "cli.docs.verdict.estimated": "\u5931\u308F\u308C\u305F\u3082\u306E\u306F\u3042\u308A\u307E\u305B\u3093\u3002\u8A00\u3044\u63DB\u3048\u305F\u5358\u4F4D\u306F\u540C\u3058\u306B\u898B\u3048\u307E\u3059(\u63A8\u5B9A)\u3002\u4E00\u5EA6\u8AAD\u3093\u3067\u304F\u3060\u3055\u3044",
+  "cli.docs.verdict.review": "\u4FEE\u6B63\u7248\u3067\u3053\u308C\u3089\u306E\u5358\u4F4D\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044",
+  "cli.docs.notVerified": "\u672A\u691C\u8A3C: \u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF {code} \u4EF6\u3001HTML \u30D6\u30ED\u30C3\u30AF {html} \u4EF6\u3001\u753B\u50CF {images} \u4EF6\u3001\u30B5\u30A4\u30BA\u4E0A\u9650\u3092\u8D85\u3048\u305F\u6587\u66F8 {documents} \u4EF6\u3002\u8907\u6570\u306E\u6587\u306B\u307E\u305F\u304C\u308B\u610F\u5473\u306F\u78BA\u8A8D\u3057\u307E\u305B\u3093\u3002",
+  "cli.docs.scopeNote": "\u30A8\u30FC\u30B8\u30A7\u30F3\u30C8\u304C\u8AAD\u307E\u306A\u3044 Markdown \u6587\u66F8\u306E\u3046\u3061\u3001\u524A\u9664\u30FB\u5909\u66F4\u3055\u308C\u305F\u6587\u66F8\u306E\u8981\u4EF6\u306E\u5358\u4F4D\u3092\u3001\u4FEE\u6B63\u7248\u306E\u3059\u3079\u3066\u306E Markdown \u30D5\u30A1\u30A4\u30EB\u3068\u7167\u5408\u3057\u307E\u3059\u3002\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF\u3001\u753B\u50CF\u3001\u8907\u6570\u306E\u6587\u306B\u307E\u305F\u304C\u308B\u610F\u5473\u306F\u691C\u8A3C\u3057\u307E\u305B\u3093\u3002",
+  "cli.links.title": "\u4FEE\u6B63\u3067\u58CA\u308C\u305F\u30EA\u30F3\u30AF(\u5143\u306E\u7248\u3067\u306F\u958B\u3051\u305F\u3082\u306E):",
+  "cli.docs.removed": "{path}(\u524A\u9664): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}",
+  "cli.docs.changed": "{path}(\u5909\u66F4): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}"
 };
 var zhC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \u5DF2\u8BFB\u53D6 {listed} \u4E2A\u6587\u4EF6\u4E2D\u7684 {read} \u4E2A \xB7 {seconds} \u79D2",
-  "cli.summary": "\u53D1\u73B0 {findings} \u9879\uFF08\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\uFF09\xB7 {evaluated} \u9879\u68C0\u67E5\u4E2D {passed} \u9879\u901A\u8FC7",
+  "cli.summary": "\u53D1\u73B0 {findings} \u9879\uFF08\u9AD8 {high}\u3001\u4E2D {medium}\u3001\u4F4E {low}\u3001\u4FE1\u606F {info}\uFF09\xB7 {evaluated} \u9879\u68C0\u67E5\u4E2D {passed} \u9879\u901A\u8FC7",
   "cli.partial": "\u90E8\u5206\u68C0\u67E5\uFF1A{reasons}",
   "cli.partialUnknown": "\u6709\u4E9B\u6587\u4EF6\u672A\u80FD\u8BFB\u53D6\u3002",
   "cli.symlinks": "\u5DF2\u8DF3\u8FC7 {count} \u4E2A\u7B26\u53F7\u94FE\u63A5\uFF08\u4ECE\u4E0D\u8DDF\u968F\uFF09\u3002",
@@ -11273,7 +11318,20 @@ var zhC = {
   "cli.keep.unknown.partial": "\u90E8\u5206\u68C0\u67E5",
   "cli.keep.unknown.unread": "\u672A\u8BFB\u53D6\u7684\u6587\u4EF6",
   "cli.keep.mandatory": "\u5FC5\u987B",
-  "cli.keep.more": "\u2026 \u8FD8\u6709 {count} \u9879"
+  "cli.keep.more": "\u2026 \u8FD8\u6709 {count} \u9879",
+  "cli.keep.scope": "\u68C0\u67E5\u6BCF\u4E2A\u4EE3\u7406\u5728 / \u8BFB\u53D6\u7684\u6307\u4EE4\u6587\u4EF6\u4E2D\u7684\u89C4\u5219\u3002\u5176\u4ED6\u6587\u6863\u5728\u4E0B\u9762\u5355\u72EC\u68C0\u67E5\uFF1B\u4E0D\u6BD4\u8F83\u4EE3\u7801\u5757\u3001HTML \u548C\u56FE\u7247\u3002",
+  "cli.keep.notVerified": "\u8FD9\u4E9B\u6587\u4EF6\u4E2D\u672A\u6BD4\u8F83\u7684\u5185\u5BB9\uFF1A\u4EE3\u7801\u5757 {code} \u4E2A\u3001HTML \u5757 {html} \u4E2A\u3001\u56FE\u7247 {images} \u4E2A\u3002",
+  "cli.docs.title": "\u5176\u4ED6\u6587\u6863\u4E2D\u7684\u8981\u6C42\uFF08README\u3001docs/ \u7B49\u4EE3\u7406\u4E0D\u8BFB\u53D6\u7684 Markdown\uFF09\uFF1A",
+  "cli.docs.none": "{documents} \u4E2A\u5176\u4ED6\u6587\u6863\u4E2D\u6CA1\u6709\u88AB\u5220\u9664\u6216\u4FEE\u6539\u7684\u6587\u6863\u3002",
+  "cli.docs.line": "{documents} \u4E2A\u6587\u6863\u4E2D\u5220\u9664 {removed} \u4E2A\u3001\u4FEE\u6539 {changed} \u4E2A\uFF1A\u8981\u6C42\u5355\u5143 {units} \u4E2A\uFF08\u6570\u503C\u3001\u4E49\u52A1\u3001\u901A\u8FC7/\u5931\u8D25\u6807\u51C6\u3001\u6761\u4EF6\u3001\u5B89\u5168\u3001\u73AF\u5883\uFF09\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF08\u56FA\u5B9A\u8BCD\u53D8\u5316 {fixed}\uFF09\uFF0C\u53EF\u80FD\u4E22\u5931 {missing} -> {verdict}",
+  "cli.docs.verdict.clean": "\u6BD4\u8F83\u7684\u6587\u5B57\u4E2D\u6CA1\u6709\u53D1\u73B0\u4E22\u5931\uFF08\u8FD9\u4E0D\u80FD\u8BC1\u660E\u542B\u4E49\u88AB\u4FDD\u7559\uFF09",
+  "cli.docs.verdict.estimated": "\u6CA1\u6709\u53D1\u73B0\u4E22\u5931\uFF1B\u6539\u5199\u7684\u5355\u5143\u770B\u4F3C\u76F8\u540C\uFF08\u4F30\u8BA1\uFF09\uFF0C\u8BF7\u8BFB\u4E00\u904D",
+  "cli.docs.verdict.review": "\u8BF7\u5728\u4FEE\u6539\u7248\u4E2D\u590D\u6838\u8FD9\u4E9B\u5355\u5143",
+  "cli.docs.notVerified": "\u672A\u9A8C\u8BC1\uFF1A\u4EE3\u7801\u5757 {code} \u4E2A\u3001HTML \u5757 {html} \u4E2A\u3001\u56FE\u7247 {images} \u4E2A\u3001\u8D85\u8FC7\u5927\u5C0F\u4E0A\u9650\u7684\u6587\u6863 {documents} \u4E2A\uFF1B\u4E0D\u68C0\u67E5\u8DE8\u591A\u4E2A\u53E5\u5B50\u7684\u542B\u4E49\u3002",
+  "cli.docs.scopeNote": "\u628A\u4EE3\u7406\u4E0D\u8BFB\u53D6\u7684 Markdown \u6587\u6863\u4E2D\u88AB\u5220\u9664\u6216\u4FEE\u6539\u7684\u6587\u6863\u7684\u8981\u6C42\u5355\u5143\uFF0C\u4E0E\u4FEE\u6539\u7248\u7684\u6240\u6709 Markdown \u6587\u4EF6\u8FDB\u884C\u6BD4\u5BF9\u3002\u4E0D\u9A8C\u8BC1\u4EE3\u7801\u5757\u3001\u56FE\u7247\u548C\u8DE8\u53E5\u5B50\u7684\u542B\u4E49\u3002",
+  "cli.links.title": "\u8FD9\u6B21\u4FEE\u6539\u5F04\u574F\u7684\u94FE\u63A5\uFF08\u5728\u539F\u7248\u4E2D\u53EF\u4EE5\u6253\u5F00\uFF09\uFF1A",
+  "cli.docs.removed": "{path}\uFF08\u5220\u9664\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}",
+  "cli.docs.changed": "{path}\uFF08\u4FEE\u6539\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}"
 };
 
 // ../core/src/i18n/messages.ts
@@ -11657,6 +11715,41 @@ function toLocale(code2) {
   return null;
 }
 
+// ../core/src/results.ts
+function changePercent(before, after) {
+  if (!Number.isFinite(before) || !Number.isFinite(after) || before === 0) return null;
+  return Math.round((after - before) / before * 100);
+}
+function allToolsSummary(report, tools) {
+  const verdict = report.rules.filter((r) => r.ruleId !== "INV-001" && r.status !== "skipped" && r.status !== "error");
+  const rulesPassed = verdict.filter((r) => r.status === "pass").length;
+  return {
+    rulesEvaluated: verdict.length,
+    rulesPassed,
+    passPercent: verdict.length ? Math.round(rulesPassed / verdict.length * 100) : null,
+    tools: tools.map((t2) => {
+      const rs = report.rules.filter((r) => t2.rules.includes(r.ruleId));
+      const findings = rs.reduce((n, r) => n + r.findings.length, 0);
+      const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
+      const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
+      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
+      return { tool: t2.id, status, findings, high };
+    })
+  };
+}
+function severityCounts(findings) {
+  const c = { total: findings.length, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
+  for (const f of findings) {
+    if (f.severity === "high" || f.severity === "medium" || f.severity === "low" || f.severity === "info") c[f.severity]++;
+    else c.unknown++;
+  }
+  return c;
+}
+function severityParts(c) {
+  const parts = [["high", c.high], ["medium", c.medium], ["low", c.low], ["info", c.info]];
+  return c.unknown ? [...parts, ["unknown", c.unknown]] : parts;
+}
+
 // ../core/src/report/rule-docs.ts
 var PUBLIC_SITE = "https://reporefit.com";
 function ruleDocUrl(locale, ruleId) {
@@ -11779,6 +11872,7 @@ function renderMarkdownReport(report, locale) {
   out.push(`| ${t(locale, "report.partial")} | ${yn(c.partial)} |`, "");
   const findings = report.rules.flatMap((r) => r.findings);
   out.push(`## ${t(locale, "report.findings")} (${findings.length})`, "");
+  if (findings.length) out.push(severityParts(severityCounts(findings)).map(([s, n]) => `${t(locale, `severity.${s}`)} ${n}`).join(" \xB7 "), "");
   if (findings.length === 0) out.push(t(locale, "report.noFindings"), "");
   findings.forEach((f, i) => out.push(findingBlock(locale, f, i + 1)));
   const unverified = report.rules.flatMap((r) => r.unverified);
@@ -11822,19 +11916,6 @@ function renderJsonReport(report) {
 // ../core/src/report/fix-plan.ts
 var ORDER = { high: 0, medium: 1, low: 2, info: 3, unknown: 4 };
 var CONFIDENCE = { high: 0, medium: 1, low: 2 };
-function fenced2(text3) {
-  const runs = text3.match(/`{3,}/g) ?? [];
-  const longest = runs.reduce((m, r) => Math.max(m, r.length), 2);
-  const fence = "`".repeat(longest + 1);
-  return `${fence}text
-${text3}
-${fence}`;
-}
-function msg2(locale, key, params) {
-  const safe = {};
-  for (const [k, v] of Object.entries(params)) safe[k] = typeof v === "string" ? code(v) : v;
-  return t(locale, key, safe).replace(/"(`[^`]*`+)"/g, "$1");
-}
 var where = (locale, f) => f.line ? code(`${f.path}:${f.line}`) : f.path === "." ? t(locale, "report.project") : code(f.path);
 function fixPlanTasks(report) {
   return report.rules.flatMap((r) => r.findings).slice().sort(
@@ -11854,13 +11935,13 @@ function renderFixPlan(report, locale) {
   if (tasks.length === 0) out.push(t(locale, "fixplan.none"), "");
   tasks.forEach((f, i) => {
     out.push(`### ${i + 1}. ${f.ruleId} \xB7 ${t(locale, `severity.${f.severity}`)} \xB7 ${t(locale, `rule.${f.ruleId}`)}`, "");
-    out.push(`- ${t(locale, "fixplan.problem")}: ${msg2(locale, f.messageKey, f.params)}`);
+    out.push(`- ${t(locale, "fixplan.problem")}: ${msg(locale, f.messageKey, f.params)}`);
     out.push(`- ${t(locale, "fixplan.target")}: ${where(locale, f.location)}${f.related?.length ? ` (${t(locale, "report.related")}: ${f.related.map((r) => where(locale, r)).join(", ")})` : ""}`);
-    out.push(`- ${t(locale, "fixplan.change")}: ${msg2(locale, f.recommendation.messageKey, f.recommendation.params)}`);
+    out.push(`- ${t(locale, "fixplan.change")}: ${msg(locale, f.recommendation.messageKey, f.recommendation.params)}`);
     out.push(`- ${t(locale, "fixplan.keep")}`);
-    out.push(`- ${t(locale, "fixplan.verify")}: ${msg2(locale, f.verification.messageKey, f.verification.params)}`);
+    out.push(`- ${t(locale, "fixplan.verify")}: ${msg(locale, f.verification.messageKey, f.verification.params)}`);
     out.push(`- ${t(locale, "report.ruleDoc")}: ${ruleDocUrl(locale, f.ruleId)}`);
-    if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced2(f.evidence));
+    if (f.evidence) out.push("", `${t(locale, "report.evidence")}:`, "", fenced(f.evidence));
     out.push("");
   });
   const unverified = report.rules.flatMap((r) => r.unverified);
@@ -12018,6 +12099,44 @@ function extractRuleUnits(doc) {
   visit(tree);
   return units;
 }
+function matchUnit(u, pool, originals) {
+  const exact = pool.find((a) => a.exact === u.exact);
+  if (exact) return { grade: "exact", at: exact, reason: null };
+  const norm = pool.find((a) => a.normalized === u.normalized);
+  if (norm) return { grade: "normalized", at: norm, reason: null };
+  const inside = pool.find((a) => a.normalized.includes(u.normalized));
+  const substantial = u.normalized.length >= 8 || (u.normalized.match(/[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length >= 4;
+  if (inside && substantial) return { grade: "structural", at: inside, reason: null };
+  const sentences = u.normalized.split(/(?<=[.!?。！？])\s*/).map((x) => normalizeRule(x)).filter((x) => x.length >= 4);
+  if (sentences.length > 1) {
+    const homes = sentences.map((x) => pool.find((a) => a.normalized.includes(x)));
+    if (homes.every(Boolean)) return { grade: "structural", at: homes[0], reason: null };
+  }
+  let best = null;
+  let score = 0;
+  for (const a of pool) {
+    if (originals.has(a.normalized) && a.normalized !== u.normalized && !sameFixed(u.fixed, a.fixed)) continue;
+    const o = ruleSimilarity(u.normalized, a.normalized);
+    if (o > score) [best, score] = [a, o];
+  }
+  if (best && score >= REVIEW_MIN) {
+    const same = sameFixed(u.fixed, best.fixed);
+    if (same && score >= ESTIMATE_MIN) return { grade: "estimated", at: best, reason: "reworded" };
+    return { grade: "review", at: best, reason: same ? "reworded" : "fixedChanged" };
+  }
+  return { grade: "missing", at: null, reason: null };
+}
+function countNotVerified(texts) {
+  const out = { codeBlocks: 0, html: 0, images: 0, documents: 0 };
+  const visit = (n) => {
+    if (n.type === "code") out.codeBlocks++;
+    else if (n.type === "html") out.html++;
+    else if (n.type === "image" || n.type === "imageReference") out.images++;
+    for (const c of n.children ?? []) visit(c);
+  };
+  for (const t2 of texts) visit(parseTree(t2.text));
+  return out;
+}
 var severity = (i) => (i.grade === "estimated" ? -10 : 0) + (i.mandatory ? 2 : 0) + (i.tags.length > 0 ? 1 : 0);
 function comparePreservation(platform, workdir, before, after) {
   const scopeOf2 = (docs) => activeContext(platform, workdir, docs);
@@ -12041,43 +12160,16 @@ function comparePreservation(platform, workdir, before, after) {
   let fixedChanged = 0;
   let missing = 0;
   let scopeReduced = 0;
-  const match = (u, pool) => {
-    const exact = pool.find((a) => a.exact === u.exact);
-    if (exact) return { grade: "exact", at: exact, reason: null };
-    const norm = pool.find((a) => a.normalized === u.normalized);
-    if (norm) return { grade: "normalized", at: norm, reason: null };
-    const inside = pool.find((a) => a.normalized.includes(u.normalized));
-    const substantial = u.normalized.length >= 8 || (u.normalized.match(/[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length >= 4;
-    if (inside && substantial) return { grade: "structural", at: inside, reason: null };
-    const sentences = u.normalized.split(/(?<=[.!?。！？])\s*/).map((s) => normalizeRule(s)).filter((s) => s.length >= 4);
-    if (sentences.length > 1) {
-      const homes = sentences.map((s) => pool.find((a) => a.normalized.includes(s)));
-      if (homes.every(Boolean)) return { grade: "structural", at: homes[0], reason: null };
-    }
-    let best = null;
-    let score = 0;
-    for (const a of pool) {
-      if (beforeNorms.has(a.normalized) && a.normalized !== u.normalized && !sameFixed(u.fixed, a.fixed)) continue;
-      const o = ruleSimilarity(u.normalized, a.normalized);
-      if (o > score) [best, score] = [a, o];
-    }
-    if (best && score >= REVIEW_MIN) {
-      const same = sameFixed(u.fixed, best.fixed);
-      if (same && score >= ESTIMATE_MIN) return { grade: "estimated", at: best, reason: "reworded" };
-      return { grade: "review", at: best, reason: same ? "reworded" : "fixedChanged" };
-    }
-    return { grade: "missing", at: null, reason: null };
-  };
   const claimed = /* @__PURE__ */ new Set();
   for (const u of beforeUnits) {
-    const inScope = match(u, afterIn);
+    const inScope = matchUnit(u, afterIn, beforeNorms);
     if (inScope.at) claimed.add(inScope.at);
     const keptGrade = inScope.grade === "exact" || inScope.grade === "normalized" || inScope.grade === "structural";
     if (keptGrade) {
       kept++;
       continue;
     }
-    const anywhere = match(u, afterAll);
+    const anywhere = matchUnit(u, afterAll, beforeNorms);
     const base2 = { before: loc2(u), mandatory: u.mandatory, tags: u.tags };
     if (anywhere.grade === "exact" || anywhere.grade === "normalized" || anywhere.grade === "structural") {
       scopeReduced++;
@@ -12120,31 +12212,56 @@ function comparePreservation(platform, workdir, before, after) {
     added,
     verdict,
     unknownReasons,
-    items
+    items,
+    notVerified: countNotVerified(before.texts.filter((t2) => beforeScope.has(t2.path)))
   };
 }
-
-// ../core/src/results.ts
-function changePercent(before, after) {
-  if (!Number.isFinite(before) || !Number.isFinite(after) || before === 0) return null;
-  return Math.round((after - before) / before * 100);
-}
-function allToolsSummary(report, tools) {
-  const verdict = report.rules.filter((r) => r.ruleId !== "INV-001" && r.status !== "skipped" && r.status !== "error");
-  const rulesPassed = verdict.filter((r) => r.status === "pass").length;
-  return {
-    rulesEvaluated: verdict.length,
-    rulesPassed,
-    passPercent: verdict.length ? Math.round(rulesPassed / verdict.length * 100) : null,
-    tools: tools.map((t2) => {
-      const rs = report.rules.filter((r) => t2.rules.includes(r.ruleId));
-      const findings = rs.reduce((n, r) => n + r.findings.length, 0);
-      const high = rs.reduce((n, r) => n + r.findings.filter((f) => f.severity === "high").length, 0);
-      const ran = rs.filter((r) => r.status !== "skipped" && r.status !== "error");
-      const status = ran.length === 0 ? report.coverage?.partial ? "unread" : "not-checked" : findings ? "issues" : ran.some((r) => r.status === "partial") ? "partial" : "clean";
-      return { tool: t2.id, status, findings, high };
-    })
-  };
+var REQUIREMENT_RE = /\d|\b(must|never|always|should|shall|required?|requires|mandatory|only|do not|don't|pass(?:es|ed)?|fail(?:s|ed|ure)?|criteri(?:a|on)|accept\w*|threshold|target|limit|at least|at most|if|when|unless|except\w*|prerequisite\w*|environment|windows|linux|macos|ubuntu|version|secur\w*|secret\w*|password\w*|credential\w*|privacy|permission\w*)\b|반드시|필수|금지|절대|해야|하지 ?마|않|통과|실패|합격|불합격|기준|목표|이상|이하|초과|미만|경우|예외|전제|사전 ?조건|환경|버전|보안|개인정보|비밀|권한|必ず|禁止|しない|ないこと|合格|不合格|基準|目標|以上|以下|未満|場合|例外|前提|環境|バージョン|セキュリティ|権限|必须|不得|不要|通过|失败|标准|目标|如果|除非|前提|环境|版本|安全|隐私|权限/i;
+var NOT_PROJECT_DOCS2 = /(^|\/)(fixtures?|__fixtures__|testdata|test-data|examples?|samples?|vendor|third[_-]party|node_modules)\//i;
+function compareDocuments(before, after) {
+  const isMd = (path) => /\.(md|mdx|markdown)$/i.test(path);
+  const docsBefore = before.texts.filter((t2) => isMd(t2.path) && !before.instruction.has(t2.path) && !NOT_PROJECT_DOCS2.test(t2.path));
+  const afterByPath = new Map(after.texts.map((t2) => [t2.path, t2.text]));
+  const touched = docsBefore.filter((t2) => afterByPath.get(t2.path) !== t2.text);
+  const removed = touched.filter((t2) => !afterByPath.has(t2.path)).length;
+  const units = touched.flatMap((t2) => extractRuleUnits(t2)).filter((u) => REQUIREMENT_RE.test(u.exact));
+  const originals = new Set(units.map((u) => u.normalized));
+  const pool = after.texts.filter((t2) => isMd(t2.path) || /\.mdc$/i.test(t2.path)).flatMap((t2) => extractRuleUnits(t2));
+  const loc2 = (u) => ({ path: u.path, line: u.line, preview: u.preview });
+  const items = [];
+  const n = { kept: 0, estimated: 0, review: 0, fixedChanged: 0, missing: 0 };
+  const gone = new Set(touched.filter((t2) => !afterByPath.has(t2.path)).map((t2) => t2.path));
+  const perDocument = new Map(touched.map((t2) => [t2.path, { path: t2.path, status: gone.has(t2.path) ? "removed" : "changed", units: 0, kept: 0, estimated: 0, review: 0, missing: 0 }]));
+  for (const u of units) {
+    const m = matchUnit(u, pool, originals);
+    const doc = perDocument.get(u.path);
+    doc.units++;
+    if (m.grade === "exact" || m.grade === "normalized" || m.grade === "structural") {
+      n.kept++;
+      doc.kept++;
+      continue;
+    }
+    if (m.grade === "estimated") {
+      n.estimated++;
+      doc.estimated++;
+    } else if (m.grade === "review") {
+      n.review++;
+      doc.review++;
+      if (m.reason === "fixedChanged") n.fixedChanged++;
+    } else {
+      n.missing++;
+      doc.missing++;
+    }
+    items.push({ grade: m.grade, reason: m.reason, before: loc2(u), after: m.at ? loc2(m.at) : null, mandatory: u.mandatory, tags: u.tags });
+  }
+  const weight = (i) => (gone.has(i.before.path) ? 8 : 0) + (i.grade === "missing" ? 4 : i.reason === "fixedChanged" ? 2 : 0) + severity(i);
+  items.sort((a, b) => weight(b) - weight(a) || (a.before.path < b.before.path ? -1 : a.before.path > b.before.path ? 1 : a.before.line - b.before.line));
+  const docs = [...perDocument.values()].filter((d) => d.units > 0 || d.status === "removed");
+  docs.sort((a, b) => a.status === b.status ? a.path < b.path ? -1 : 1 : a.status === "removed" ? -1 : 1);
+  const provided = before.texts.filter((t2) => isMd(t2.path)).length;
+  const notVerified = { ...countNotVerified(touched), documents: Math.max(0, before.markdownRead - provided) };
+  const verdict = touched.length === 0 ? "none" : n.missing + n.review > 0 ? "review" : n.estimated > 0 ? "estimated" : "clean";
+  return { documents: docsBefore.length, removed, changed: touched.length - removed, units: units.length, ...n, verdict, perDocument: docs, items, notVerified };
 }
 
 // ../core/src/compare.ts
@@ -12166,8 +12283,21 @@ function compareRuns(a, b, folder2 = "") {
     rules: ids.map((ruleId) => ({ ruleId, before: count(a.report, ruleId), after: count(b.report, ruleId) })),
     findings: { before: total(a.report), after: total(b.report) },
     tokens,
-    preservation
+    preservation,
+    documents: documentsOf(a, b),
+    brokenLinks: brokenLinks(a.report, b.report)
   };
+}
+function documentsOf(a, b) {
+  const instruction = new Set((a.report.metrics.tokens?.docs ?? []).map((d) => d.path));
+  const markdownRead = a.report.rules.find((r) => r.ruleId === "MD-001")?.inspected ?? 0;
+  return compareDocuments({ texts: a.texts, instruction, markdownRead }, { texts: b.texts });
+}
+function brokenLinks(a, b) {
+  const md003 = (r) => r.rules.find((x) => x.ruleId === "MD-003")?.findings ?? [];
+  const key = (path, target) => `${path}\0${String(target ?? "")}`;
+  const before = new Set(md003(a).map((f) => key(f.location.path, f.params.target)));
+  return md003(b).filter((f) => !before.has(key(f.location.path, f.params.target))).map((f) => ({ path: f.location.path, line: f.location.line, target: String(f.params.target ?? "") }));
 }
 
 // ../core/src/tools.ts
@@ -12345,7 +12475,7 @@ function shouldFail(r, failOn) {
 }
 
 // src/version.ts
-var VERSION = "0.4.1";
+var VERSION = "0.4.2";
 
 // src/mcp.ts
 import { createInterface } from "node:readline";
@@ -12354,6 +12484,7 @@ import { resolve as resolve2 } from "node:path";
 
 // src/compare.ts
 import * as nodePath from "node:path";
+var COMPARE_SCHEMA_VERSION = "1.0.0";
 function tokenChangeText(c, locale) {
   if (c.before === null || c.after === null || c.delta === null) return null;
   const delta = c.delta > 0 ? `+${c.delta}` : String(c.delta);
@@ -12368,8 +12499,14 @@ function renderCompare(c, tool2, locale) {
   lines.push(L("compare.tokens"));
   if (c.tokens.length === 0) lines.push(`  ${L("compare.noAgents")}`);
   for (const x of c.tokens) lines.push(`  ${tokenChangeText(x, locale) ?? L("compare.notComparable", { agent: t(locale, `platform.${x.platform}`) })}`);
-  lines.push(`  ${L("compare.limits")}`, "", L("keep.title"));
+  lines.push(`  ${L("compare.limits")}`, "", L("keep.title"), `  ${L("keep.scope")}`);
   if (c.preservation.length === 0) lines.push(`  ${L("keep.none")}`);
+  const item = (i) => {
+    const where3 = i.after ? ` -> ${i.after.path}:${i.after.line}` : "";
+    const reason = i.reason ? ` (${L(`keep.reason.${i.reason}`)})` : "";
+    return `    ${i.before.path}:${i.before.line}${where3}  ${L(`keep.grade.${i.grade}`)}${reason}${i.mandatory ? ` [${L("keep.mandatory")}]` : ""}  ${i.before.preview}`;
+  };
+  const unchecked = (n) => n.codeBlocks + n.html + n.images + n.documents > 0;
   for (const r of c.preservation) {
     const verdict = r.verdict === "unknown" ? L("keep.verdict.unknown", { reasons: r.unknownReasons.map((x) => L(`keep.unknown.${x}`)).join(", ") }) : L(`keep.verdict.${r.verdict}`);
     lines.push(
@@ -12388,14 +12525,97 @@ function renderCompare(c, tool2, locale) {
         verdict
       })}`
     );
-    for (const i of r.items.slice(0, 10)) {
-      const where3 = i.after ? ` -> ${i.after.path}:${i.after.line}` : "";
-      const reason = i.reason ? ` (${L(`keep.reason.${i.reason}`)})` : "";
-      lines.push(`    ${i.before.path}:${i.before.line}${where3}  ${L(`keep.grade.${i.grade}`)}${reason}${i.mandatory ? ` [${L("keep.mandatory")}]` : ""}  ${i.before.preview}`);
-    }
+    for (const i of r.items.slice(0, 10)) lines.push(item(i));
     if (r.items.length > 10) lines.push(`    ${L("keep.more", { count: r.items.length - 10 })}`);
+    if (unchecked(r.notVerified)) lines.push(`    ${L("keep.notVerified", { code: r.notVerified.codeBlocks, html: r.notVerified.html, images: r.notVerified.images })}`);
+  }
+  const d = c.documents;
+  lines.push("", L("docs.title"));
+  if (d.verdict === "none") lines.push(`  ${L("docs.none", { documents: d.documents })}`);
+  else {
+    lines.push(
+      `  ${L("docs.line", { removed: d.removed, changed: d.changed, documents: d.documents, units: d.units, kept: d.kept, estimated: d.estimated, review: d.review, fixed: d.fixedChanged, missing: d.missing, verdict: L(`docs.verdict.${d.verdict}`) })}`
+    );
+    for (const x of d.perDocument.slice(0, 20)) lines.push(`    ${L(`docs.${x.status}`, { path: x.path, units: x.units, kept: x.kept, estimated: x.estimated, review: x.review, missing: x.missing })}`);
+    for (const i of d.items.slice(0, 10)) lines.push(item(i));
+    if (d.items.length > 10) lines.push(`    ${L("keep.more", { count: d.items.length - 10 })}`);
+  }
+  if (unchecked(d.notVerified) || d.verdict !== "none") {
+    lines.push(`  ${L("docs.notVerified", { code: d.notVerified.codeBlocks, html: d.notVerified.html, images: d.notVerified.images, documents: d.notVerified.documents })}`);
+  }
+  if (c.brokenLinks.length) {
+    lines.push("", L("links.title"));
+    for (const l of c.brokenLinks.slice(0, 20)) lines.push(`  ${l.path}:${l.line} -> ${l.target}`);
+    if (c.brokenLinks.length > 20) lines.push(`  ${L("keep.more", { count: c.brokenLinks.length - 20 })}`);
   }
   return lines.join("\n") + "\n";
+}
+function compareJson(c, tool2, locale) {
+  const agent = (p) => t(locale, `platform.${p}`);
+  const item = (i) => ({
+    before: `${i.before.path}:${i.before.line}`,
+    after: i.after ? `${i.after.path}:${i.after.line}` : null,
+    grade: i.grade,
+    reason: i.reason,
+    mandatory: i.mandatory,
+    text: i.before.preview
+  });
+  const nv = (n) => ({ code_blocks: n.codeBlocks, html: n.html, images: n.images, documents: n.documents });
+  const d = c.documents;
+  return {
+    kind: "reporefit-compare",
+    schema_version: COMPARE_SCHEMA_VERSION,
+    engine: ENGINE_VERSION,
+    ruleset: RULESET_VERSION,
+    tool: tool2,
+    findings: c.findings,
+    rules: c.rules.filter((r) => r.before || r.after).map((r) => ({ rule: r.ruleId, before: r.before, after: r.after })),
+    // percent: signed change rounded to an integer (negative = fewer tokens), null when the original had 0 tokens.
+    tokens: c.tokens.map((x) => ({
+      agent: x.platform,
+      name: agent(x.platform),
+      before: x.before,
+      after: x.after,
+      change: x.delta,
+      percent: x.percent,
+      summary: tokenChangeText(x, locale) ?? t(locale, "cli.compare.notComparable", { agent: agent(x.platform) })
+    })),
+    token_note: t(locale, "cli.compare.limits"),
+    preservation: c.preservation.map((r) => ({
+      agent: r.platform,
+      name: agent(r.platform),
+      rules: r.units,
+      mandatory: r.mandatory,
+      kept: r.kept,
+      probably_same: r.estimated,
+      review: r.review,
+      fixed_tokens_changed: r.fixedChanged,
+      possible_losses: r.missing,
+      out_of_scope: r.scopeReduced,
+      duplicates_removed: r.removedDuplicates,
+      new: r.added,
+      verdict: r.verdict,
+      items: r.items.slice(0, 20).map(item),
+      not_verified: nv(r.notVerified)
+    })),
+    documents: {
+      documents: d.documents,
+      removed: d.removed,
+      changed: d.changed,
+      units: d.units,
+      kept: d.kept,
+      probably_same: d.estimated,
+      review: d.review,
+      fixed_tokens_changed: d.fixedChanged,
+      possible_losses: d.missing,
+      verdict: d.verdict,
+      per_document: d.perDocument.map((x) => ({ path: x.path, status: x.status, units: x.units, kept: x.kept, probably_same: x.estimated, review: x.review, possible_losses: x.missing })),
+      items: d.items.slice(0, 50).map(item),
+      not_verified: nv(d.notVerified),
+      note: t(locale, "cli.docs.scopeNote")
+    },
+    broken_links: c.brokenLinks
+  };
 }
 function badgeLink(folder2, file, path = nodePath) {
   const rel = path.relative(path.resolve(folder2), path.resolve(file));
@@ -12597,7 +12817,8 @@ function summarize(r, locale, max) {
     status: r.findings.length ? "findings" : c.partial ? "partial-clean" : "clean",
     checks: { evaluated: r.evaluated, passed: r.passed },
     findings_total: r.findings.length,
-    by_severity: { high: r.bySeverity.high, medium: r.bySeverity.medium, low: r.bySeverity.low },
+    // Every finding is in exactly one severity: the parts add up to findings_total (info included).
+    by_severity: { high: r.bySeverity.high, medium: r.bySeverity.medium, low: r.bySeverity.low, info: r.bySeverity.info },
     coverage: { files_listed: c.discovered, files_read: c.inspected, partial: c.partial, reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params)) },
     findings: r.findings.slice(0, max).map((f) => ({
       rule: f.ruleId,
@@ -12639,62 +12860,17 @@ async function callTool(name, args) {
     const a = await runFolder(folder(args.before), opts);
     const b = await runFolder(folder(args.after), opts);
     const c = compareRuns({ report: a.report, texts: a.instructionTexts }, { report: b.report, texts: b.instructionTexts });
-    const agent = (p) => t(locale, `platform.${p}`);
-    return JSON.stringify(
-      {
-        engine: ENGINE_VERSION,
-        ruleset: RULESET_VERSION,
-        tool: a.tool,
-        findings: c.findings,
-        rules: c.rules.filter((r) => r.before || r.after).map((r) => ({ rule: r.ruleId, before: r.before, after: r.after })),
-        // percent: signed change rounded to an integer (negative = fewer tokens), null when the original had 0 tokens.
-        tokens: c.tokens.map((x) => ({
-          agent: x.platform,
-          name: agent(x.platform),
-          before: x.before,
-          after: x.after,
-          change: x.delta,
-          percent: x.percent,
-          summary: tokenChangeText(x, locale) ?? t(locale, "cli.compare.notComparable", { agent: agent(x.platform) })
-        })),
-        token_note: t(locale, "cli.compare.limits"),
-        preservation: c.preservation.map((r) => ({
-          agent: r.platform,
-          name: agent(r.platform),
-          rules: r.units,
-          mandatory: r.mandatory,
-          kept: r.kept,
-          probably_same: r.estimated,
-          review: r.review,
-          fixed_tokens_changed: r.fixedChanged,
-          possible_losses: r.missing,
-          out_of_scope: r.scopeReduced,
-          duplicates_removed: r.removedDuplicates,
-          new: r.added,
-          verdict: r.verdict,
-          items: r.items.slice(0, 20).map((i) => ({
-            before: `${i.before.path}:${i.before.line}`,
-            after: i.after ? `${i.after.path}:${i.after.line}` : null,
-            grade: i.grade,
-            reason: i.reason,
-            mandatory: i.mandatory,
-            text: i.before.preview
-          }))
-        }))
-      },
-      null,
-      2
-    );
+    return JSON.stringify(compareJson(c, a.tool, locale), null, 2);
   }
   throw new ToolError(`Unknown tool: ${name}`);
 }
-async function handle(msg3) {
-  const reply = (result) => ({ jsonrpc: "2.0", id: msg3.id, result });
-  const fail = (code2, message) => ({ jsonrpc: "2.0", id: msg3.id ?? null, error: { code: code2, message } });
-  if (msg3.id === void 0) return null;
-  switch (msg3.method) {
+async function handle(msg2) {
+  const reply = (result) => ({ jsonrpc: "2.0", id: msg2.id, result });
+  const fail = (code2, message) => ({ jsonrpc: "2.0", id: msg2.id ?? null, error: { code: code2, message } });
+  if (msg2.id === void 0) return null;
+  switch (msg2.method) {
     case "initialize": {
-      const asked = String(msg3.params?.protocolVersion ?? "");
+      const asked = String(msg2.params?.protocolVersion ?? "");
       return reply({
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
@@ -12707,8 +12883,8 @@ async function handle(msg3) {
     case "tools/list":
       return reply({ tools: toolsList });
     case "tools/call": {
-      const name = String(msg3.params?.name ?? "");
-      const args = msg3.params?.arguments ?? {};
+      const name = String(msg2.params?.name ?? "");
+      const args = msg2.params?.arguments ?? {};
       try {
         return reply({ content: [{ type: "text", text: await callTool(name, args) }], isError: false });
       } catch (e) {
@@ -12717,21 +12893,21 @@ async function handle(msg3) {
       }
     }
     default:
-      return fail(-32601, `Method not found: ${msg3.method}`);
+      return fail(-32601, `Method not found: ${msg2.method}`);
   }
 }
 function serveStdio() {
   const rl = createInterface({ input: process.stdin });
   rl.on("line", async (line) => {
     if (!line.trim()) return;
-    let msg3;
+    let msg2;
     try {
-      msg3 = JSON.parse(line);
+      msg2 = JSON.parse(line);
     } catch {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }) + "\n");
       return;
     }
-    const out = await handle(msg3);
+    const out = await handle(msg2);
     if (out) process.stdout.write(JSON.stringify(out) + "\n");
   });
   process.stderr.write(`RepoRefit MCP server ${VERSION} ready (stdio, read-only, no network)
@@ -12739,6 +12915,17 @@ function serveStdio() {
 }
 
 // src/cli.ts
+var SCAN_OPTIONS = ["tool", "lang", "fail-on", "ignore", "max-files", "max-read-mb", "no-gitignore", "quiet"];
+var OPTIONS = {
+  scan: [...SCAN_OPTIONS, "format", "out"],
+  fix: [...SCAN_OPTIONS, "out"],
+  report: [...SCAN_OPTIONS, "out"],
+  badge: [...SCAN_OPTIONS, "out"],
+  compare: [...SCAN_OPTIONS, "format", "out"],
+  rules: ["tool", "lang"],
+  mcp: []
+};
+var FORMATS = { scan: ["text", "json", "md", "fix"], compare: ["text", "json"] };
 var DOCS = "https://reporefit.com/en/cli/";
 var RULES_URL = (locale, id) => `https://reporefit.com/${locale === "zh-Hans" ? "zh-cn" : locale}/rules/#${id.toLowerCase()}`;
 var HELP = `RepoRefit ${VERSION} (engine ${ENGINE_VERSION}, rules ${RULESET_VERSION})
@@ -12752,15 +12939,15 @@ Commands:
   fix [folder]              write an AI fix plan (Markdown) for Claude Code, Codex and others
   report [folder]           write reporefit-report.md and reporefit-report.json
   badge [folder]            write a README badge SVG (counts only)
-  compare <before> <after>  compare two copies of a project: findings and estimated tokens
+  compare <before> <after>  compare two copies: findings, tokens per agent, rule and document preservation
   rules                     list rule IDs with their documentation links
   mcp                       run as an MCP server over stdio (for Claude Code, Cursor and other agents)
   help | version
 
 Options:
   --tool <id>        all (default), ${TOOLS.map((x) => x.id).join(", ")}
-  --format <f>       scan output: text (default), json, md
-  --out <path>       output file (fix, badge, scan) or folder (report); missing folders are created
+  --format <f>       scan: text (default), json, md, fix; compare: text (default), json
+  --out <path>       output file (scan, fix, badge, compare) or folder (report); missing folders are created
   --lang <l>         en (default), ko, ja, zh-Hans
   --fail-on <s>      exit 1 when a finding is at least: high, medium, low, none (default)
   --ignore <glob>    extra ignore pattern, gitignore syntax (repeatable)
@@ -12786,7 +12973,7 @@ function parse2(argv) {
     else if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const k = eq > 0 ? a.slice(2, eq) : a.slice(2);
-      if (!VALUED.has(k)) return `Unknown option: ${a}`;
+      if (!VALUED.has(k)) return `Unknown option: ${a}${k === "json" ? " (use --format json)" : ""}`;
       const v = eq > 0 ? a.slice(eq + 1) : argv[++i];
       if (v === void 0) return `Missing value for --${k}`;
       if (k === "ignore") ignore.push(v);
@@ -12809,7 +12996,7 @@ function renderText(r, locale) {
   }
   if (!r.findings.length) lines.push(t(locale, "report.noFindings"));
   const b = r.bySeverity;
-  lines.push("", t(locale, "cli.summary", { findings: r.findings.length, high: b.high, medium: b.medium, low: b.low, passed: r.passed, evaluated: r.evaluated }));
+  lines.push("", t(locale, "cli.summary", { findings: r.findings.length, high: b.high, medium: b.medium, low: b.low, info: b.info, passed: r.passed, evaluated: r.evaluated }));
   if (c.partial) lines.push(t(locale, "cli.partial", { reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params)).join(" ") || t(locale, "cli.partialUnknown") }));
   if (r.listing.skippedSymlinks) lines.push(t(locale, "cli.symlinks", { count: r.listing.skippedSymlinks }));
   if (r.findings.length) lines.push(t(locale, "cli.ruleDetails", { url: RULES_URL(locale, r.findings[0].ruleId).replace(/#.*$/, "") }));
@@ -12884,6 +13071,11 @@ Run "reporefit help" for usage.
   if (command === "version") return io.out(`${VERSION} (engine ${ENGINE_VERSION}, rules ${RULESET_VERSION})
 `), 0;
   const locale = toLocale(opts.lang ?? "en") ?? "en";
+  const given = [...Object.keys(opts), ...p.flags, ...p.ignore.length ? ["ignore"] : []].filter((k) => k !== "help" && k !== "version");
+  const unused = OPTIONS[command] ? given.find((k) => !OPTIONS[command].includes(k)) : void 0;
+  if (unused) return io.err(`Option --${unused} is not used by ${command}.
+Run "reporefit help" for usage.
+`), 2;
   if (command === "mcp") {
     serveStdio();
     return new Promise(() => {
@@ -12896,7 +13088,8 @@ Run "reporefit help" for usage.
     return 0;
   }
   const format = opts.format ?? "text";
-  if (!["text", "md", "json", "fix"].includes(format)) return io.err(`Unknown --format: ${format}
+  const formats = FORMATS[command] ?? ["text"];
+  if (!formats.includes(format)) return io.err(`Unknown --format for ${command}: ${format} (use ${formats.join(", ")})
 `), 2;
   const failOn = opts["fail-on"] ?? "none";
   if (!["high", "medium", "low", "none"].includes(failOn)) return io.err(`Unknown --fail-on: ${failOn}
@@ -12931,7 +13124,10 @@ Run "reporefit help" for usage.
     const b = await scan(args[1]);
     if (typeof b === "number") return b;
     const c = compareRuns({ report: a.report, texts: a.instructionTexts }, { report: b.report, texts: b.instructionTexts });
-    io.out(renderCompare(c, a.tool, locale));
+    const text3 = format === "json" ? JSON.stringify(compareJson(c, a.tool, locale), null, 2) + "\n" : renderCompare(c, a.tool, locale);
+    if (opts.out) {
+      if (!writeOutput(io, locale, opts.out, text3)) return 2;
+    } else io.out(text3);
     return shouldFail(b, failOn) ? 1 : 0;
   }
   const r = await scan(args[0] ?? ".");
