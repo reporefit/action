@@ -55,4 +55,4 @@ Setup for other clients: https://reporefit.com/en/mcp/
 
 Every rule ID (for example `SEC-001`) is explained at https://reporefit.com/en/rules/
 
-RepoRefit 0.4.0 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md
+RepoRefit 0.4.1 · MIT License · Third-party notices in THIRD_PARTY_NOTICES.md

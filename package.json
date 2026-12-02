@@ -1,6 +1,6 @@
 {
   "name": "reporefit",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Check AI coding projects (instructions, tokens, secrets, MCP, dependencies, structure, deploy setup) on your own machine. Nothing is uploaded.",
   "type": "module",
   "bin": {
@@ -23,6 +23,11 @@
   },
   "bugs": {
     "url": "https://github.com/reporefit/action/issues"
+  },
+  "reporefit": {
+    "engine": "0.4.1",
+    "rules": "2026.12.8",
+    "schema": "0.3.0"
   },
   "keywords": [
     "claude-code",
