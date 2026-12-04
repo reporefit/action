@@ -7,12 +7,12 @@ var __export = (target, all2) => {
 
 // src/cli.ts
 import { mkdirSync, statSync as statSync3, writeFileSync } from "node:fs";
-import { dirname as dirname2, join as join4, resolve as resolve3 } from "node:path";
+import { dirname as dirname2, join as join6, resolve as resolve3 } from "node:path";
 
 // ../core/src/types.ts
-var SCHEMA_VERSION = "0.3.0";
-var ENGINE_VERSION = "0.4.3";
-var RULESET_VERSION = "2026.12.9";
+var SCHEMA_VERSION = "0.4.0";
+var ENGINE_VERSION = "0.5.0";
+var RULESET_VERSION = "2026.12.15";
 
 // ../core/src/input/limits.ts
 var MiB = 1024 * 1024;
@@ -46,6 +46,673 @@ var LIMITS = {
 function limitsFor(profile, overrides = {}) {
   return { ...LIMITS[profile], ...overrides };
 }
+
+// ../core/src/rules/lockfiles.ts
+var lines = (text3) => text3.split(/\r\n|\r|\n/);
+var unquote = (s) => s.trim().replace(/^["']|["']$/g, "");
+var pypiName = (n) => n.toLowerCase().replace(/[._]+/g, "-");
+var CRATES_IO = /^(registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index|sparse\+https:\/\/index\.crates\.io\/?)$/;
+var PYPI_INDEX = /^https:\/\/(pypi\.org|pypi\.python\.org)\/simple\/?$/;
+var RUBYGEMS = /^https?:\/\/rubygems\.org\/?$/;
+var PUB_DEV = /^https:\/\/pub\.(dev|dartlang\.org)\/?$/;
+var NPM_PUBLIC = /^https?:\/\/(registry\.npmjs\.org|registry\.yarnpkg\.com|registry\.npmmirror\.com)(\/|$)/;
+var PYPI_FILES = /^https:\/\/(files\.pythonhosted\.org|pypi\.org|pypi\.python\.org)\//;
+function add(out, ecosystem, name, version, source) {
+  out.packages.push({ ecosystem, name, version, source, scoped: ecosystem === "npm" && name.startsWith("@") });
+}
+function pnpmLock(doc, out) {
+  let inPackages = false;
+  const seen = /* @__PURE__ */ new Set();
+  let cur = null;
+  const finish = () => {
+    if (!cur) return;
+    if (cur.reason) out.excluded.push({ source: doc.path, line: cur.line, name: cur.name, reason: cur.reason });
+    else if (!seen.has(`${cur.name}@${cur.version}`)) {
+      seen.add(`${cur.name}@${cur.version}`);
+      add(out, "npm", cur.name, cur.version, doc.path);
+    }
+    cur = null;
+  };
+  lines(doc.text).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      finish();
+      inPackages = /^packages:\s*$/.test(raw);
+      return;
+    }
+    if (!inPackages) return;
+    if (/^ {2}\S/.test(raw)) {
+      finish();
+      const key = raw.trim().replace(/^'|'?:\s*$/g, "");
+      if (/^(file|link|git\+\w+|github|https?):|^[\w.-]+\.(com|org|net)\//.test(key)) {
+        out.excluded.push({ source: doc.path, line: i + 1, name: key, reason: "local" });
+        return;
+      }
+      const m = /^ {2}'?\/?((?:@[^/@'\s]+\/)?[^/@'\s(:]+)[@/]([^/'\s(:_]+)(?:[_(][^\s]*)?'?:\s*$/.exec(raw);
+      if (!m) return;
+      const [, name, version] = m;
+      cur = { name, version, line: i + 1, reason: /^(link:|file:|git\+|github:|https?:)/.test(version) ? "local" : "" };
+      return;
+    }
+    if (!cur) return;
+    const res = /^ {4}resolution:\s*\{(.*)\}\s*$/.exec(raw);
+    if (!res) return;
+    const tarball = /\btarball:\s*'?([^,'\s}]+)/.exec(res[1])?.[1];
+    if (/\b(directory|repo|commit):/.test(res[1]) || tarball && /codeload\.github\.com|^file:/.test(tarball)) cur.reason = "local";
+    else if (tarball && !NPM_PUBLIC.test(tarball)) cur.reason = "url";
+  });
+  finish();
+}
+function packageLock(doc, out) {
+  let json;
+  try {
+    json = JSON.parse(doc.text);
+  } catch {
+    return;
+  }
+  const put = (alias, version, resolved, link, realName) => {
+    if (!alias) return;
+    let name = realName || alias;
+    const v1Alias = /^npm:((?:@[^@/]+\/)?[^@]+)@(.+)$/.exec(version ?? "");
+    if (v1Alias) [, name, version] = v1Alias;
+    if (link || !version || /^(file:|link:|git\+|github:|https?:)/.test(version) || resolved && /^(file:|git\+)/.test(resolved)) {
+      out.excluded.push({ source: doc.path, line: 1, name, reason: "local" });
+      return;
+    }
+    if (resolved && /^https?:/.test(resolved) && !NPM_PUBLIC.test(resolved)) {
+      out.excluded.push({ source: doc.path, line: 1, name, reason: /codeload\.github\.com/.test(resolved) ? "local" : "url" });
+      return;
+    }
+    add(out, "npm", name, version, doc.path);
+  };
+  if (json.packages) {
+    for (const [key, v] of Object.entries(json.packages)) {
+      const at = key.lastIndexOf("node_modules/");
+      if (at < 0) continue;
+      put(key.slice(at + "node_modules/".length), v.version, v.resolved, v.link, v.name);
+    }
+  } else if (json.dependencies) {
+    const walk2 = (deps) => {
+      for (const [name, v] of Object.entries(deps)) {
+        const d = v;
+        put(name, d.version, d.resolved);
+        if (d.dependencies) walk2(d.dependencies);
+      }
+    };
+    walk2(json.dependencies);
+  }
+}
+function requirements(doc, out) {
+  lines(doc.text).forEach((raw, i) => {
+    const line = raw.replace(/\s+#.*$/, "").replace(/\s+--hash[=\s]\S+/g, "").replace(/\s*\\$/, "").trim();
+    if (!line || line.startsWith("#") || line.startsWith("-")) return;
+    if (/^(git\+|https?:|file:|\.|\/)/.test(line) || line.includes(" @ ")) {
+      out.excluded.push({ source: doc.path, line: i + 1, name: line.split(/[\s@=<>!~;[]/)[0] || line, reason: line.includes("://") ? "url" : "local" });
+      return;
+    }
+    const pinned = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9._+!-]+)\s*(;.*)?$/.exec(line);
+    if (pinned) {
+      out.packages.push({ ecosystem: "PyPI", name: pypiName(pinned[1]), version: pinned[2], source: doc.path, scoped: false });
+      return;
+    }
+    const name = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(line)?.[1] ?? line;
+    out.excluded.push({ source: doc.path, line: i + 1, name, reason: /[<>~!=]/.test(line) ? "range" : "no-version" });
+  });
+}
+function yarnLock(doc, out) {
+  let cur = null;
+  const finish = () => {
+    if (!cur) return;
+    if (cur.local || cur.priv || !cur.version) out.excluded.push({ source: doc.path, line: cur.line, name: cur.name, reason: cur.priv && !cur.local ? "url" : "local" });
+    else add(out, "npm", cur.name, cur.version, doc.path);
+    cur = null;
+  };
+  const LOCAL = /^(workspace|link|file|portal|patch|git|git\+[a-z]+|github|https?):|^(\.\.?|~)?\/|^[\w.-]+\/[\w.-]+(#.*)?$/;
+  lines(doc.text).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      finish();
+      if (raw.startsWith("#") || raw.startsWith("__metadata") || !raw.trimEnd().endsWith(":")) return;
+      const first = unquote(raw.trimEnd().slice(0, -1).split(",")[0]);
+      const at = first.indexOf("@", 1);
+      if (at < 0) return;
+      let name = first.slice(0, at);
+      let spec = first.slice(at + 1);
+      const alias = /^npm:((?:@[^@/]+\/)?[^@]+)@(.*)$/.exec(spec);
+      if (alias) [, name, spec] = alias;
+      spec = spec.replace(/^npm:/, "");
+      cur = { name, line: i + 1, local: LOCAL.test(spec), priv: false, version: "" };
+      return;
+    }
+    if (!cur) return;
+    const r = /^ {2}resolution:\s*"?([^"]+)"?\s*$/.exec(raw);
+    if (r) {
+      const at = r[1].indexOf("@", 1);
+      if (at > 0 && LOCAL.test(r[1].slice(at + 1))) cur.local = true;
+      else if (at > 0 && r[1].slice(at + 1).startsWith("npm:")) cur.name = r[1].slice(0, at);
+    }
+    const res = /^ {2}resolved\s+"([^"]+)"/.exec(raw);
+    if (res && /^(git[+:]|file:|ssh:)|codeload\.github\.com|\.git(#|$)/.test(res[1])) cur.local = true;
+    else if (res && /^https?:/.test(res[1]) && !NPM_PUBLIC.test(res[1])) cur.priv = true;
+    const v = /^ {2}version:?\s+"?([^"\s]+)"?\s*$/.exec(raw);
+    if (v) cur.version = v[1];
+  });
+  finish();
+}
+function bunLock(doc, out) {
+  let indent = -1;
+  lines(doc.text).forEach((raw, i) => {
+    const open = /^([ \t]+)"packages":\s*\{\s*$/.exec(raw);
+    if (open && indent === -1) {
+      indent = open[1].length;
+      return;
+    }
+    if (indent < 0) return;
+    if (new RegExp(`^[ \\t]{${indent}}\\}`).test(raw)) {
+      indent = -2;
+      return;
+    }
+    if (indent === -2) return;
+    const m = /^[ \t]+"[^"]+":\s*\[\s*"((?:@[^@"/]+\/)?[^@"]+)@([^"]*)"(?:\s*,\s*"([^"]*)")?/.exec(raw);
+    if (!m) return;
+    let [, name, version] = m;
+    const url = m[3];
+    if (url && /^https?:/.test(url) && !NPM_PUBLIC.test(url)) {
+      out.excluded.push({ source: doc.path, line: i + 1, name, reason: "url" });
+      return;
+    }
+    const alias = /^npm:((?:@[^@/]+\/)?[^@]+)@(.+)$/.exec(version);
+    if (alias) [, name, version] = alias;
+    if (!version || /^(workspace:|link:|file:|git|github:|https?:|\.)/.test(version) || /^[^@]+@(git|github|https?)/.test(version)) out.excluded.push({ source: doc.path, line: i + 1, name, reason: "local" });
+    else add(out, "npm", name, version.replace(/^npm:/, ""), doc.path);
+  });
+}
+function tomlPackages(ecosystem) {
+  return (doc, out) => {
+    let cur = null;
+    let table = "";
+    const finish = () => {
+      if (!cur || !cur.name) return;
+      const name = ecosystem === "PyPI" ? pypiName(cur.name) : cur.name;
+      if (ecosystem === "crates.io") {
+        if (!cur.source) return;
+        if (!CRATES_IO.test(unquote(cur.source))) out.excluded.push({ source: doc.path, line: cur.line, name, reason: "url" });
+        else if (cur.version) add(out, ecosystem, name, cur.version, doc.path);
+        return;
+      }
+      const notRegistry = /\b(git|path|directory|editable|url|virtual|file)\s*=/.test(cur.source);
+      const registry = /\bregistry\s*=\s*"([^"]*)"/.exec(cur.source)?.[1];
+      const otherIndex = cur.sourceType !== "" || registry !== void 0 && !PYPI_INDEX.test(registry) || cur.files.length > 0 && !cur.files.some((u) => PYPI_FILES.test(u));
+      if (notRegistry || otherIndex || !cur.version)
+        out.excluded.push({ source: doc.path, line: cur.line, name, reason: notRegistry || /^(git|directory|file)$/.test(cur.sourceType) ? "local" : otherIndex ? "url" : "no-version" });
+      else add(out, ecosystem, name, cur.version, doc.path);
+    };
+    lines(doc.text).forEach((raw, i) => {
+      const t2 = raw.trim();
+      if (/^\[\[package\]\]$/.test(t2)) {
+        finish();
+        cur = { name: "", version: "", line: i + 1, source: "", sourceType: "", files: [] };
+        table = "package";
+        return;
+      }
+      if (/^\[/.test(t2)) {
+        table = /^\[package\.source\]$/.test(t2) ? "source" : "other";
+        if (!/^\[\[?package\./.test(t2)) {
+          finish();
+          cur = null;
+        }
+        return;
+      }
+      if (!cur) return;
+      if (table === "package" && t2.startsWith("{")) {
+        const u = /\burl\s*=\s*"([^"]+)"/.exec(t2)?.[1];
+        if (u) cur.files.push(u);
+        return;
+      }
+      const kv = /^([\w-]+)\s*=\s*(.+)$/.exec(t2);
+      if (!kv) return;
+      const [, key, value] = kv;
+      if (table === "package") {
+        if (key === "name") cur.name = unquote(value);
+        else if (key === "version") cur.version = unquote(value);
+        else if (key === "source") cur.source += ` ${value}`;
+        else if (/^(git|path|url|editable|directory|file)$/.test(key)) cur.source += ` ${key} =`;
+      } else if (table === "source" && key === "type") cur.sourceType = unquote(value);
+    });
+    finish();
+  };
+}
+function composerLock(doc, out) {
+  let json;
+  try {
+    json = JSON.parse(doc.text);
+  } catch {
+    return;
+  }
+  for (const p of [...json.packages ?? [], ...json["packages-dev"] ?? []]) {
+    if (!p.name) continue;
+    if (p.dist?.type === "path") out.excluded.push({ source: doc.path, line: 1, name: p.name, reason: "local" });
+    else if (!/^https?:\/\/(repo\.)?packagist\.org\//.test(p["notification-url"] ?? "")) out.excluded.push({ source: doc.path, line: 1, name: p.name, reason: "url" });
+    else if (!p.version || /^dev-|\.x-dev$/.test(p.version)) out.excluded.push({ source: doc.path, line: 1, name: p.name, reason: "url" });
+    else add(out, "Packagist", p.name, p.version.replace(/^v(?=\d)/, ""), doc.path);
+  }
+}
+function gemfileLock(doc, out) {
+  let section = "";
+  let remotes = [];
+  let inSpecs = false;
+  lines(doc.text).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      section = raw.trim();
+      remotes = [];
+      inSpecs = false;
+      return;
+    }
+    const rem = /^ {2}remote:\s*(\S+)\s*$/.exec(raw);
+    if (rem) remotes.push(rem[1]);
+    if (/^ {2}specs:\s*$/.test(raw)) {
+      inSpecs = true;
+      return;
+    }
+    if (/^ {2}\S/.test(raw)) inSpecs = false;
+    if (!inSpecs) return;
+    const m = /^ {4}([A-Za-z0-9._-]+) \(([^)]+)\)\s*$/.exec(raw);
+    if (!m) return;
+    const [, name, full] = m;
+    if (section !== "GEM" || !remotes.length || !remotes.every((r) => RUBYGEMS.test(r))) {
+      out.excluded.push({ source: doc.path, line: i + 1, name, reason: section === "PATH" ? "local" : "url" });
+      return;
+    }
+    const version = full.replace(/-(?:x86|x64|arm|aarch64|universal|java|mingw|mswin|darwin|linux|musl)[\w.-]*$/, "");
+    add(out, "RubyGems", name, version, doc.path);
+  });
+}
+function nugetLock(doc, out) {
+  let json;
+  try {
+    json = JSON.parse(doc.text);
+  } catch {
+    return;
+  }
+  const seen = /* @__PURE__ */ new Set();
+  for (const deps of Object.values(json.dependencies ?? {})) {
+    for (const [name, d] of Object.entries(deps)) {
+      if (d.type === "Project") continue;
+      if (!d.resolved) {
+        out.excluded.push({ source: doc.path, line: 1, name, reason: "no-version" });
+        continue;
+      }
+      const key = `${name.toLowerCase()}@${d.resolved}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      add(out, "NuGet", name, d.resolved, doc.path);
+    }
+  }
+}
+function pipfileLock(doc, out) {
+  let json;
+  try {
+    json = JSON.parse(doc.text);
+  } catch {
+    return;
+  }
+  const sources = new Map((json._meta?.sources ?? []).map((s) => [s.name ?? "", s.url ?? ""]));
+  const privateIndex = (d) => d.index !== void 0 && !PYPI_INDEX.test(sources.get(d.index) ?? "");
+  for (const group of ["default", "develop"]) {
+    for (const [name, d] of Object.entries(json[group] ?? {})) {
+      const exact = /^==\s*(\S+)$/.exec(d.version ?? "");
+      if (d.git || d.path || d.file || d.editable) out.excluded.push({ source: doc.path, line: 1, name: pypiName(name), reason: "local" });
+      else if (privateIndex(d)) out.excluded.push({ source: doc.path, line: 1, name: pypiName(name), reason: "url" });
+      else if (exact) add(out, "PyPI", pypiName(name), exact[1], doc.path);
+      else out.excluded.push({ source: doc.path, line: 1, name: pypiName(name), reason: "no-version" });
+    }
+  }
+}
+function pubspecLock(doc, out) {
+  let inPackages = false;
+  let cur = null;
+  const finish = () => {
+    if (!cur) return;
+    const publicHost = !cur.url || PUB_DEV.test(cur.url);
+    if (cur.source === "hosted" && cur.version && publicHost) add(out, "Pub", cur.name, cur.version, doc.path);
+    else if (cur.source !== "sdk") out.excluded.push({ source: doc.path, line: cur.line, name: cur.name, reason: cur.source === "git" || cur.source === "hosted" ? "url" : "local" });
+    cur = null;
+  };
+  lines(doc.text).forEach((raw, i) => {
+    if (/^\S/.test(raw)) {
+      finish();
+      inPackages = /^packages:\s*$/.test(raw);
+      return;
+    }
+    if (!inPackages) return;
+    const pkg = /^ {2}([\w.-]+):\s*$/.exec(raw);
+    if (pkg) {
+      finish();
+      cur = { name: pkg[1], line: i + 1, source: "", version: "", url: "" };
+      return;
+    }
+    if (!cur) return;
+    const kv = /^ {4}(source|version):\s*"?([^"\s]+)"?\s*$/.exec(raw);
+    if (kv) cur[kv[1]] = kv[2];
+    const url = /^ {6}url:\s*"?([^"\s]+)"?\s*$/.exec(raw);
+    if (url) cur.url = url[1];
+  });
+  finish();
+}
+function goMod(doc, out) {
+  const req = /* @__PURE__ */ new Map();
+  const replaced = /* @__PURE__ */ new Map();
+  let block = "";
+  lines(doc.text).forEach((raw, i) => {
+    const t2 = raw.replace(/\/\/.*$/, "").trim();
+    const open = /^(require|replace)\s*\($/.exec(t2);
+    if (open) {
+      block = open[1];
+      return;
+    }
+    if (t2 === ")") {
+      block = "";
+      return;
+    }
+    const single = /^(require|replace)\s+(.+)$/.exec(t2);
+    const kind = single ? single[1] : block;
+    const body = single ? single[2] : t2;
+    if (kind === "require") {
+      const m = /^(\S+)\s+(v\S+)$/.exec(body);
+      if (m) req.set(m[1], { version: m[2], line: i + 1 });
+    } else if (kind === "replace") {
+      const m = /^(\S+)(?:\s+v\S+)?\s*=>\s*(\S+)(?:\s+(v\S+))?$/.exec(body);
+      if (m) replaced.set(m[1], { to: m[2], version: m[3] ?? "" });
+    }
+  });
+  for (const [name, r] of req) {
+    const rep = replaced.get(name);
+    if (rep && !rep.version) {
+      out.excluded.push({ source: doc.path, line: r.line, name, reason: "local" });
+      continue;
+    }
+    add(out, "Go", rep ? rep.to : name, (rep ? rep.version : r.version).replace(/^v/, ""), doc.path);
+  }
+}
+function gradleLock(doc, out) {
+  for (const raw of lines(doc.text)) {
+    const m = /^([\w.-]+):([\w.-]+):([^=\s]+)=/.exec(raw.trim());
+    if (m) add(out, "Maven", `${m[1]}:${m[2]}`, m[3], doc.path);
+  }
+}
+function mixLock(doc, out) {
+  lines(doc.text).forEach((raw, i) => {
+    const hex = /^\s*"([\w-]+)":\s*\{:hex,\s*:"?([\w-]+)"?,\s*"([^"]+)"/.exec(raw);
+    if (hex) {
+      const repo = /"([^"]+)"(?:,\s*"[0-9a-f]+")?\s*\},?\s*$/.exec(raw)?.[1];
+      if (repo && repo !== "hexpm" && repo !== hex[3] && !/^[0-9a-f]{32,}$/.test(repo)) out.excluded.push({ source: doc.path, line: i + 1, name: hex[2], reason: "url" });
+      else add(out, "Hex", hex[2], hex[3], doc.path);
+      return;
+    }
+    const other = /^\s*"([\w-]+)":\s*\{:(git|path)\b/.exec(raw);
+    if (other) out.excluded.push({ source: doc.path, line: i + 1, name: other[1], reason: other[2] === "git" ? "url" : "local" });
+  });
+}
+var LOCK_PARSERS = [
+  { manager: "npm", ecosystem: "npm", file: /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/, parse: packageLock },
+  { manager: "pnpm", ecosystem: "npm", file: /(^|\/)pnpm-lock\.yaml$/, parse: pnpmLock },
+  { manager: "yarn", ecosystem: "npm", file: /(^|\/)yarn\.lock$/, parse: yarnLock },
+  { manager: "bun", ecosystem: "npm", file: /(^|\/)bun\.lock$/, parse: bunLock },
+  { manager: "pip", ecosystem: "PyPI", file: /(^|\/)requirements[^/]*\.txt$/, parse: requirements },
+  { manager: "poetry", ecosystem: "PyPI", file: /(^|\/)poetry\.lock$/, parse: tomlPackages("PyPI") },
+  { manager: "uv", ecosystem: "PyPI", file: /(^|\/)uv\.lock$/, parse: tomlPackages("PyPI") },
+  { manager: "pdm", ecosystem: "PyPI", file: /(^|\/)pdm\.lock$/, parse: tomlPackages("PyPI") },
+  { manager: "pipenv", ecosystem: "PyPI", file: /(^|\/)Pipfile\.lock$/, parse: pipfileLock },
+  { manager: "cargo", ecosystem: "crates.io", file: /(^|\/)Cargo\.lock$/, parse: tomlPackages("crates.io") },
+  { manager: "composer", ecosystem: "Packagist", file: /(^|\/)composer\.lock$/, parse: composerLock },
+  { manager: "bundler", ecosystem: "RubyGems", file: /(^|\/)Gemfile\.lock$/, parse: gemfileLock },
+  { manager: "nuget", ecosystem: "NuGet", file: /(^|\/)packages\.lock\.json$/, parse: nugetLock },
+  { manager: "pub", ecosystem: "Pub", file: /(^|\/)pubspec\.lock$/, parse: pubspecLock },
+  { manager: "go", ecosystem: "Go", file: /(^|\/)go\.mod$/, parse: goMod },
+  { manager: "gradle", ecosystem: "Maven", file: /(^|\/)gradle\.lockfile$/, parse: gradleLock },
+  { manager: "mix", ecosystem: "Hex", file: /(^|\/)mix\.lock$/, parse: mixLock }
+];
+
+// ../core/src/stack/catalog.ts
+var LANGUAGES = [
+  { id: "javascript", name: "JavaScript", group: "code", ext: ["js", "mjs", "cjs", "jsx"] },
+  { id: "typescript", name: "TypeScript", group: "code", ext: ["ts", "mts", "cts", "tsx"] },
+  { id: "vue", name: "Vue SFC", group: "code", ext: ["vue"] },
+  { id: "svelte", name: "Svelte", group: "code", ext: ["svelte"] },
+  { id: "astro", name: "Astro", group: "code", ext: ["astro"] },
+  { id: "python", name: "Python", group: "code", ext: ["py", "pyi", "pyw"] },
+  { id: "jupyter", name: "Jupyter Notebook", group: "data", ext: ["ipynb"] },
+  { id: "java", name: "Java", group: "code", ext: ["java"] },
+  { id: "kotlin", name: "Kotlin", group: "code", ext: ["kt", "kts"] },
+  { id: "csharp", name: "C#", group: "code", ext: ["cs", "csx"] },
+  { id: "razor", name: "Razor", group: "markup", ext: ["cshtml", "razor"] },
+  { id: "fsharp", name: "F#", group: "code", ext: ["fs", "fsi", "fsx"] },
+  { id: "vbnet", name: "Visual Basic .NET", group: "code", ext: ["vb"] },
+  { id: "c", name: "C", group: "code", ext: ["c", "h"] },
+  { id: "cpp", name: "C++", group: "code", ext: ["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "ipp", "inl"] },
+  { id: "objc", name: "Objective-C", group: "code", ext: ["m", "mm"] },
+  { id: "go", name: "Go", group: "code", ext: ["go"] },
+  { id: "rust", name: "Rust", group: "code", ext: ["rs"] },
+  { id: "php", name: "PHP", group: "code", ext: ["php", "phtml"] },
+  { id: "ruby", name: "Ruby", group: "code", ext: ["rb", "rake", "gemspec", "erb"], names: /^(gemfile|rakefile)$/i },
+  { id: "swift", name: "Swift", group: "code", ext: ["swift"] },
+  { id: "dart", name: "Dart", group: "code", ext: ["dart"] },
+  { id: "scala", name: "Scala", group: "code", ext: ["scala", "sc", "sbt"] },
+  { id: "groovy", name: "Groovy", group: "code", ext: ["groovy", "gvy", "gradle"], names: /^jenkinsfile$/i },
+  { id: "lua", name: "Lua", group: "code", ext: ["lua", "rockspec"] },
+  { id: "r", name: "R", group: "code", ext: ["r", "rmd"] },
+  { id: "julia", name: "Julia", group: "code", ext: ["jl"] },
+  { id: "elixir", name: "Elixir", group: "code", ext: ["ex", "exs", "heex"] },
+  { id: "erlang", name: "Erlang", group: "code", ext: ["erl", "hrl"] },
+  { id: "haskell", name: "Haskell", group: "code", ext: ["hs", "lhs", "cabal"] },
+  { id: "clojure", name: "Clojure", group: "code", ext: ["clj", "cljs", "cljc", "edn"] },
+  { id: "zig", name: "Zig", group: "code", ext: ["zig", "zon"] },
+  { id: "perl", name: "Perl", group: "code", ext: ["pl", "pm", "t"] },
+  { id: "solidity", name: "Solidity", group: "code", ext: ["sol"] },
+  { id: "gdscript", name: "GDScript", group: "code", ext: ["gd"] },
+  { id: "hlsl", name: "HLSL", group: "shader", ext: ["hlsl", "fx", "fxh", "usf", "ush"] },
+  { id: "glsl", name: "GLSL", group: "shader", ext: ["glsl", "vert", "frag", "geom", "comp", "tesc", "tese"] },
+  { id: "wgsl", name: "WGSL", group: "shader", ext: ["wgsl"] },
+  { id: "sql", name: "SQL", group: "query", ext: ["sql", "ddl"] },
+  { id: "plsql", name: "PL/SQL", group: "query", ext: ["pks", "pkb", "pls", "plb", "plsql"] },
+  { id: "graphql", name: "GraphQL", group: "query", ext: ["graphql", "gql"] },
+  { id: "protobuf", name: "Protocol Buffers", group: "data", ext: ["proto"] },
+  { id: "shell", name: "Shell", group: "script", ext: ["sh", "bash", "zsh", "ksh", "fish"] },
+  { id: "powershell", name: "PowerShell", group: "script", ext: ["ps1", "psm1", "psd1"] },
+  { id: "batch", name: "Batch", group: "script", ext: ["bat", "cmd"] },
+  { id: "html", name: "HTML", group: "markup", ext: ["html", "htm", "xhtml"] },
+  { id: "css", name: "CSS", group: "style", ext: ["css"] },
+  { id: "scss", name: "SCSS/Sass", group: "style", ext: ["scss", "sass"] },
+  { id: "less", name: "Less", group: "style", ext: ["less"] },
+  { id: "xml", name: "XML", group: "config", ext: ["xml", "xaml", "xsd", "xsl", "csproj", "fsproj", "vbproj", "props", "targets", "plist", "config"] },
+  { id: "json", name: "JSON", group: "config", ext: ["json", "jsonc", "json5"] },
+  { id: "yaml", name: "YAML", group: "config", ext: ["yaml", "yml"] },
+  { id: "toml", name: "TOML", group: "config", ext: ["toml"] },
+  { id: "ini", name: "INI", group: "config", ext: ["ini", "cfg", "conf"] },
+  { id: "properties", name: "Properties", group: "config", ext: ["properties"] },
+  { id: "hcl", name: "HCL (Terraform)", group: "config", ext: ["tf", "tfvars", "hcl", "tofu"] },
+  { id: "dockerfile", name: "Dockerfile", group: "config", ext: ["dockerfile", "containerfile"], names: /^(dockerfile|containerfile)(\..+)?$/i },
+  { id: "make", name: "Makefile", group: "script", ext: ["mk", "mak"], names: /^(gnu)?makefile$/i },
+  { id: "cmake", name: "CMake", group: "script", ext: ["cmake"], names: /^cmakelists\.txt$/i },
+  { id: "markdown", name: "Markdown", group: "markup", ext: ["md", "markdown", "mdx", "mdc"] }
+];
+var BY_EXT = /* @__PURE__ */ new Map();
+for (const l of LANGUAGES) for (const e of l.ext) BY_EXT.set(e, l);
+function languageOf(path) {
+  const base2 = path.slice(path.lastIndexOf("/") + 1);
+  const byName = LANGUAGES.find((l) => l.names?.test(base2));
+  if (byName) return byName;
+  const dot = base2.lastIndexOf(".");
+  return dot <= 0 ? void 0 : BY_EXT.get(base2.slice(dot + 1).toLowerCase());
+}
+var PACKAGE_MANAGERS = [
+  { id: "npm", name: "npm", ecosystem: "npm", manifests: /(^|\/)package\.json$/, lockfiles: /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/ },
+  { id: "pnpm", name: "pnpm", ecosystem: "npm", manifests: /(^|\/)pnpm-workspace\.yaml$/, lockfiles: /(^|\/)pnpm-lock\.yaml$/ },
+  { id: "yarn", name: "Yarn", ecosystem: "npm", manifests: /(^|\/)\.yarnrc(\.yml)?$/, lockfiles: /(^|\/)yarn\.lock$/ },
+  { id: "bun", name: "Bun", ecosystem: "npm", manifests: /(^|\/)bunfig\.toml$/, lockfiles: /(^|\/)bun\.lockb?$/ },
+  { id: "deno", name: "Deno", ecosystem: "npm", manifests: /(^|\/)deno\.jsonc?$/, lockfiles: /(^|\/)deno\.lock$/ },
+  { id: "pip", name: "pip", ecosystem: "PyPI", manifests: /(^|\/)(requirements[^/]*\.(txt|in)|setup\.py|setup\.cfg)$/ },
+  { id: "uv", name: "uv", ecosystem: "PyPI", manifests: /(^|\/)uv\.toml$/, lockfiles: /(^|\/)uv\.lock$/ },
+  { id: "poetry", name: "Poetry", ecosystem: "PyPI", manifests: /(^|\/)poetry\.toml$/, lockfiles: /(^|\/)poetry\.lock$/ },
+  { id: "pipenv", name: "Pipenv", ecosystem: "PyPI", manifests: /(^|\/)Pipfile$/, lockfiles: /(^|\/)Pipfile\.lock$/ },
+  { id: "pdm", name: "PDM", ecosystem: "PyPI", manifests: /(^|\/)\.pdm\.toml$/, lockfiles: /(^|\/)pdm\.lock$/ },
+  { id: "conda", name: "Conda", ecosystem: "", manifests: /(^|\/)(environment|conda)\.ya?ml$/, lockfiles: /(^|\/)conda-lock\.ya?ml$/ },
+  { id: "pyproject", name: "pyproject.toml", ecosystem: "PyPI", manifests: /(^|\/)pyproject\.toml$/ },
+  { id: "maven", name: "Maven", ecosystem: "Maven", manifests: /(^|\/)pom\.xml$/ },
+  { id: "gradle", name: "Gradle", ecosystem: "Maven", manifests: /(^|\/)(build|settings)\.gradle(\.kts)?$/, lockfiles: /(^|\/)gradle\.lockfile$/ },
+  { id: "nuget", name: "NuGet", ecosystem: "NuGet", manifests: /(^|\/)(packages\.config|Directory\.Packages\.props|[^/]+\.nuspec)$/, lockfiles: /(^|\/)packages\.lock\.json$/ },
+  { id: "msbuild", name: "MSBuild", ecosystem: "NuGet", manifests: /\.(csproj|fsproj|vbproj|sln|slnx)$/i },
+  { id: "go", name: "Go Modules", ecosystem: "Go", manifests: /(^|\/)go\.mod$/, lockfiles: /(^|\/)go\.sum$/ },
+  { id: "cargo", name: "Cargo", ecosystem: "crates.io", manifests: /(^|\/)Cargo\.toml$/, lockfiles: /(^|\/)Cargo\.lock$/ },
+  { id: "composer", name: "Composer", ecosystem: "Packagist", manifests: /(^|\/)composer\.json$/, lockfiles: /(^|\/)composer\.lock$/ },
+  { id: "bundler", name: "Bundler / RubyGems", ecosystem: "RubyGems", manifests: /(^|\/)(Gemfile|[^/]+\.gemspec)$/, lockfiles: /(^|\/)Gemfile\.lock$/ },
+  { id: "pub", name: "Dart Pub", ecosystem: "Pub", manifests: /(^|\/)pubspec\.yaml$/, lockfiles: /(^|\/)pubspec\.lock$/ },
+  { id: "swiftpm", name: "Swift Package Manager", ecosystem: "SwiftURL", manifests: /(^|\/)Package\.swift$/, lockfiles: /(^|\/)Package\.resolved$/ },
+  { id: "cocoapods", name: "CocoaPods", ecosystem: "", manifests: /(^|\/)(Podfile|[^/]+\.podspec)$/, lockfiles: /(^|\/)Podfile\.lock$/ },
+  { id: "carthage", name: "Carthage", ecosystem: "", manifests: /(^|\/)Cartfile$/, lockfiles: /(^|\/)Cartfile\.resolved$/ },
+  { id: "conan", name: "Conan", ecosystem: "ConanCenter", manifests: /(^|\/)conanfile\.(txt|py)$/, lockfiles: /(^|\/)conan\.lock$/ },
+  { id: "vcpkg", name: "vcpkg", ecosystem: "", manifests: /(^|\/)vcpkg\.json$/, lockfiles: /(^|\/)vcpkg-configuration\.json$/ },
+  { id: "cmake", name: "CMake", ecosystem: "", manifests: /(^|\/)CMakeLists\.txt$/ },
+  { id: "meson", name: "Meson", ecosystem: "", manifests: /(^|\/)meson\.build$/ },
+  { id: "bazel", name: "Bazel", ecosystem: "", manifests: /(^|\/)(MODULE\.bazel|WORKSPACE(\.bazel)?|BUILD\.bazel)$/, lockfiles: /(^|\/)MODULE\.bazel\.lock$/ },
+  { id: "sbt", name: "sbt", ecosystem: "Maven", manifests: /(^|\/)build\.sbt$/ },
+  { id: "mix", name: "Mix", ecosystem: "Hex", manifests: /(^|\/)mix\.exs$/, lockfiles: /(^|\/)mix\.lock$/ },
+  { id: "rebar3", name: "Rebar3", ecosystem: "Hex", manifests: /(^|\/)rebar\.config$/, lockfiles: /(^|\/)rebar\.lock$/ },
+  { id: "cabal", name: "Cabal", ecosystem: "Hackage", manifests: /(^|\/)([^/]+\.cabal|cabal\.project)$/, lockfiles: /(^|\/)cabal\.project\.freeze$/ },
+  { id: "stack", name: "Stack", ecosystem: "Hackage", manifests: /(^|\/)stack\.yaml$/, lockfiles: /(^|\/)stack\.yaml\.lock$/ },
+  { id: "renv", name: "renv", ecosystem: "CRAN", manifests: /(^|\/)DESCRIPTION$/, lockfiles: /(^|\/)renv\.lock$/ },
+  { id: "julia", name: "Julia Pkg", ecosystem: "", manifests: /(^|\/)(Julia)?Project\.toml$/, lockfiles: /(^|\/)(Julia)?Manifest\.toml$/ },
+  { id: "luarocks", name: "LuaRocks", ecosystem: "", manifests: /\.rockspec$/ }
+];
+var PY = /(^|\/)(requirements[^/]*\.(txt|in)|pyproject\.toml|Pipfile|setup\.py|setup\.cfg|environment\.ya?ml)$/;
+var JVM = /(^|\/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|libs\.versions\.toml)$/;
+var DOTNET = /\.(csproj|fsproj|vbproj)$|(^|\/)(packages\.config|Directory\.Packages\.props)$/i;
+var GOMOD = /(^|\/)go\.mod$/;
+var CARGO = /(^|\/)Cargo\.toml$/;
+var GEM = /(^|\/)Gemfile$/;
+var PUB = /(^|\/)pubspec\.yaml$/;
+var MIX = /(^|\/)mix\.exs$/;
+var SBT = /(^|\/)(build\.sbt|project\/plugins\.sbt)$/;
+var CMAKE = /(^|\/)CMakeLists\.txt$/;
+var SWIFT = /\.swift$/;
+var COMPOSE = /(^|\/)(docker-)?compose(\.[^/]+)?\.ya?ml$/;
+var ANY_DEPS = (re) => [PY, JVM, DOTNET, GOMOD, CARGO, GEM, PUB, MIX, SBT, COMPOSE].map((p) => [p, re]);
+var TECHNOLOGIES = [
+  // JavaScript / TypeScript (package.json and deno.json dependency names)
+  { id: "nodejs", name: "Node.js", category: "framework", paths: /(^|\/)(package\.json|\.nvmrc|\.node-version)$/ },
+  { id: "react", name: "React", category: "framework", deps: ["react"] },
+  { id: "nextjs", name: "Next.js", category: "framework", deps: ["next"], paths: /(^|\/)next\.config\.[cm]?[jt]s$/ },
+  { id: "vue", name: "Vue", category: "framework", deps: ["vue"] },
+  { id: "nuxt", name: "Nuxt", category: "framework", deps: ["nuxt", "nuxt3"], paths: /(^|\/)nuxt\.config\.[cm]?[jt]s$/ },
+  { id: "angular", name: "Angular", category: "framework", deps: ["@angular/core"], paths: /(^|\/)angular\.json$/ },
+  { id: "svelte", name: "Svelte", category: "framework", deps: ["svelte", "@sveltejs/kit"] },
+  { id: "astro", name: "Astro", category: "framework", deps: ["astro"], paths: /(^|\/)astro\.config\.[cm]?[jt]s$/ },
+  { id: "express", name: "Express", category: "framework", deps: ["express"] },
+  { id: "nestjs", name: "NestJS", category: "framework", deps: ["@nestjs/core"] },
+  { id: "fastify", name: "Fastify", category: "framework", deps: ["fastify"] },
+  { id: "hono", name: "Hono", category: "framework", deps: ["hono"] },
+  { id: "deno", name: "Deno", category: "framework", paths: /(^|\/)deno\.jsonc?$/ },
+  { id: "bun", name: "Bun", category: "framework", paths: /(^|\/)(bun\.lockb?|bunfig\.toml)$/ },
+  { id: "electron", name: "Electron", category: "framework", deps: ["electron"] },
+  { id: "react-native", name: "React Native", category: "framework", deps: ["react-native", "expo"] },
+  { id: "threejs", name: "Three.js", category: "framework", deps: ["three"] },
+  { id: "babylonjs", name: "Babylon.js", category: "framework", deps: ["@babylonjs/core", "babylonjs"] },
+  { id: "phaser", name: "Phaser", category: "framework", deps: ["phaser"] },
+  // Python
+  { id: "fastapi", name: "FastAPI", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])fastapi(?![\w-])/im]] },
+  { id: "django", name: "Django", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])django(?![\w-])/im]], paths: /(^|\/)manage\.py$/ },
+  { id: "flask", name: "Flask", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])flask(?![\w-])/im]] },
+  { id: "sqlalchemy", name: "SQLAlchemy", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])sqlalchemy(?![\w-])/im]] },
+  { id: "celery", name: "Celery", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])celery(?![\w-])/im]] },
+  { id: "pytorch", name: "PyTorch", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])(torch|pytorch)(?![\w-])/im]] },
+  { id: "tensorflow", name: "TensorFlow", category: "framework", text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])tensorflow(?![\w-])/im]] },
+  { id: "jupyter", name: "Jupyter", category: "framework", paths: /\.ipynb$/, text: [[PY, /(?:^\s*(?:-\s*)?["']?|(?:dependencies|requires|install_requires)\s*=\s*\[[^\]]*["'])(jupyter|jupyterlab|notebook)(?![\w-])/im]] },
+  // Java / Kotlin
+  { id: "spring-boot", name: "Spring Boot", category: "framework", text: [[JVM, /spring-boot/]] },
+  { id: "spring", name: "Spring Framework", category: "framework", text: [[JVM, /org\.springframework/]] },
+  { id: "spring-mvc", name: "Spring MVC", category: "framework", text: [[JVM, /spring-webmvc|spring-boot-starter-web\b/]] },
+  { id: "jakarta-ee", name: "Jakarta EE / Java EE", category: "framework", text: [[JVM, /jakarta\.(platform|servlet|ws\.rs)|javax\.servlet|javaee-api/]], paths: /(^|\/)WEB-INF\/web\.xml$/ },
+  { id: "hibernate", name: "Hibernate", category: "framework", text: [[JVM, /hibernate/]] },
+  { id: "mybatis", name: "MyBatis", category: "framework", text: [[JVM, /mybatis/]] },
+  { id: "jpa", name: "JPA", category: "framework", text: [[JVM, /(jakarta|javax)\.persistence|spring-boot-starter-data-jpa/]], paths: /(^|\/)META-INF\/persistence\.xml$/ },
+  { id: "tomcat", name: "Tomcat", category: "framework", text: [[JVM, /^(?!.*\bexclu).*\btomcat-(embed-core|catalina|jasper|coyote|juli)\b/m]], paths: /(^|\/)(META-INF\/context\.xml|conf\/server\.xml)$/ },
+  { id: "quartz", name: "Quartz", category: "framework", text: [[JVM, /org\.quartz-scheduler|quartz-scheduler|spring-boot-starter-quartz/]] },
+  { id: "ktor", name: "Ktor", category: "framework", text: [[JVM, /io\.ktor/]] },
+  { id: "android", name: "Android", category: "framework", paths: /(^|\/)AndroidManifest\.xml$/, text: [[JVM, /com\.android\.(application|library)/]] },
+  // .NET
+  { id: "dotnet", name: ".NET (SDK-style)", category: "framework", text: [[DOTNET, /<Project\s+Sdk=|<TargetFrameworks?>net(\d|coreapp|standard)/i]] },
+  { id: "dotnet-framework", name: ".NET Framework", category: "framework", text: [[DOTNET, /<TargetFrameworkVersion>v[1-4]\.|<TargetFrameworks?>(?:[^<]*;)?net[1-4]\d{1,2}(?![\d.])/i]], paths: /(^|\/)packages\.config$/i },
+  { id: "aspnet-core", name: "ASP.NET Core", category: "framework", text: [[DOTNET, /Microsoft\.NET\.Sdk\.Web|Microsoft\.AspNetCore/i]] },
+  { id: "wpf", name: "WPF", category: "framework", text: [[DOTNET, /<UseWPF>\s*true/i]] },
+  { id: "winforms", name: "WinForms", category: "framework", text: [[DOTNET, /<UseWindowsForms>\s*true|System\.Windows\.Forms/i]] },
+  { id: "blazor", name: "Blazor", category: "framework", text: [[DOTNET, /BlazorWebAssembly|Microsoft\.AspNetCore\.Components/i]], paths: /\.razor$/ },
+  { id: "maui", name: ".NET MAUI", category: "framework", text: [[DOTNET, /<UseMaui>\s*true|Microsoft\.Maui/i]] },
+  { id: "avalonia", name: "Avalonia", category: "framework", text: [[DOTNET, /Avalonia/]], paths: /\.axaml$/ },
+  { id: "monogame", name: "MonoGame", category: "framework", text: [[DOTNET, /MonoGame\./]] },
+  { id: "unity", name: "Unity", category: "framework", paths: /(^|\/)ProjectSettings\/ProjectVersion\.txt$|(^|\/)Packages\/manifest\.json$|\.unity$/ },
+  // C / C++
+  { id: "cmake", name: "CMake", category: "framework", paths: CMAKE },
+  { id: "qt", name: "Qt", category: "framework", paths: /\.(pro|qrc|qml)$/, text: [[CMAKE, /find_package\s*\(\s*Qt\d?/i]] },
+  { id: "unreal", name: "Unreal Engine", category: "framework", paths: /\.(uproject|uplugin)$|\.Build\.cs$/ },
+  { id: "embedded", name: "Embedded (PlatformIO, ESP-IDF, Zephyr, STM32, Arduino)", category: "framework", paths: /(^|\/)(platformio\.ini|sdkconfig(\.defaults)?|prj\.conf|west\.yml)$|\.(ioc|ino)$/ },
+  // Go
+  { id: "gin", name: "Gin", category: "framework", text: [[GOMOD, /github\.com\/gin-gonic\/gin/]] },
+  { id: "echo", name: "Echo", category: "framework", text: [[GOMOD, /github\.com\/labstack\/echo/]] },
+  { id: "fiber", name: "Fiber", category: "framework", text: [[GOMOD, /github\.com\/gofiber\/fiber/]] },
+  { id: "grpc", name: "gRPC", category: "framework", text: [[GOMOD, /google\.golang\.org\/grpc/], ...ANY_DEPS(/\bgrpc/i), [/\.proto$/, /^\s*service\s+\w+\s*\{/m]] },
+  // Rust
+  { id: "tokio", name: "Tokio", category: "framework", text: [[CARGO, /^\s*tokio\s*=/m]] },
+  { id: "axum", name: "Axum", category: "framework", text: [[CARGO, /^\s*axum\s*=/m]] },
+  { id: "actix", name: "Actix Web", category: "framework", text: [[CARGO, /^\s*actix-web\s*=/m]] },
+  { id: "tauri", name: "Tauri", category: "framework", text: [[CARGO, /^\s*tauri\s*=/m]], deps: ["@tauri-apps/api"], paths: /(^|\/)tauri\.conf\.json$/ },
+  { id: "bevy", name: "Bevy", category: "framework", text: [[CARGO, /^\s*bevy\s*=/m]] },
+  // PHP, Ruby
+  { id: "laravel", name: "Laravel", category: "framework", deps: ["laravel/framework"], paths: /(^|\/)artisan$/ },
+  { id: "symfony", name: "Symfony", category: "framework", deps: ["symfony/framework-bundle"], paths: /(^|\/)symfony\.lock$/ },
+  { id: "wordpress", name: "WordPress", category: "framework", paths: /(^|\/)(wp-config(-sample)?\.php|wp-content\/)/ },
+  { id: "rails", name: "Ruby on Rails", category: "framework", text: [[GEM, /^\s*gem\s+["']rails["']/m]], paths: /(^|\/)config\/routes\.rb$/ },
+  { id: "sinatra", name: "Sinatra", category: "framework", text: [[GEM, /^\s*gem\s+["']sinatra["']/m]] },
+  // Apple, Dart, JVM others, games
+  { id: "xcode", name: "Xcode (iOS / macOS)", category: "framework", paths: /\.(xcodeproj|xcworkspace)\// },
+  { id: "swiftui", name: "SwiftUI", category: "framework", text: [[SWIFT, /^\s*import\s+SwiftUI\b/m]] },
+  { id: "uikit", name: "UIKit", category: "framework", text: [[SWIFT, /^\s*import\s+UIKit\b/m]] },
+  { id: "flutter", name: "Flutter", category: "framework", text: [[PUB, /^\s*flutter\s*:/m]] },
+  { id: "play", name: "Play Framework", category: "framework", text: [[SBT, /playframework|com\.typesafe\.play/]] },
+  { id: "phoenix", name: "Phoenix", category: "framework", text: [[MIX, /:phoenix\b/]] },
+  { id: "godot", name: "Godot", category: "framework", paths: /(^|\/)project\.godot$|\.(tscn|tres)$/ },
+  { id: "gamemaker", name: "GameMaker", category: "framework", paths: /\.yyp$/ },
+  // Databases (drivers in manifests, SQL dialect files, compose images)
+  { id: "postgresql", name: "PostgreSQL", category: "database", deps: ["pg", "postgres", "@neondatabase/serverless"], text: [...ANY_DEPS(/psycopg|asyncpg|postgresql|npgsql|lib\/pq|jackc\/pgx|tokio-postgres|postgrex|image:\s*["']?postgres/i), [GEM, /^\s*gem\s+["']pg["']/m]] },
+  { id: "mysql", name: "MySQL", category: "database", deps: ["mysql", "mysql2"], text: [...ANY_DEPS(/mysqlclient|pymysql|mysql-connector|MySqlConnector|MySql\.Data|go-sql-driver\/mysql|myxql|image:\s*["']?mysql/i), [GEM, /^\s*gem\s+["']mysql2["']/m]] },
+  { id: "mariadb", name: "MariaDB", category: "database", deps: ["mariadb"], text: ANY_DEPS(/mariadb/i) },
+  { id: "sqlserver", name: "SQL Server", category: "database", deps: ["mssql", "tedious"], text: ANY_DEPS(/Microsoft\.Data\.SqlClient|System\.Data\.SqlClient|mssql-jdbc|pyodbc|pymssql|EntityFrameworkCore\.SqlServer|mcr\.microsoft\.com\/mssql/i) },
+  { id: "oracle", name: "Oracle Database", category: "database", deps: ["oracledb"], text: ANY_DEPS(/oracledb|cx_Oracle|ojdbc|Oracle\.ManagedDataAccess|godror/i), paths: /\.(pks|pkb|pls|plb)$/ },
+  { id: "sqlite", name: "SQLite", category: "database", deps: ["sqlite3", "better-sqlite3", "sql.js"], text: ANY_DEPS(/sqlite/i) },
+  { id: "mongodb", name: "MongoDB", category: "database", deps: ["mongodb", "mongoose"], text: ANY_DEPS(/pymongo|motor\b|mongo-driver|MongoDB\.Driver|image:\s*["']?mongo/i) },
+  { id: "redis", name: "Redis", category: "database", deps: ["redis", "ioredis"], text: ANY_DEPS(/\bredis\b|StackExchange\.Redis|go-redis/i) },
+  // Infrastructure
+  { id: "docker", name: "Docker", category: "infrastructure", paths: /(^|\/)(Dockerfile|Containerfile)(\.[^/]+)?$|\.dockerfile$/i },
+  { id: "compose", name: "Docker Compose", category: "infrastructure", paths: COMPOSE },
+  { id: "kubernetes", name: "Kubernetes", category: "infrastructure", paths: /(^|\/)(k8s|kubernetes|manifests)\/[^/]+\.ya?ml$|(^|\/)kustomization\.ya?ml$/, text: [[/\.ya?ml$/, /^kind:\s*(Deployment|StatefulSet|DaemonSet|Ingress|CronJob|Pod)\s*$/m]] },
+  { id: "helm", name: "Helm", category: "infrastructure", paths: /(^|\/)Chart\.yaml$/ },
+  { id: "terraform", name: "Terraform", category: "infrastructure", paths: /\.tf$|(^|\/)\.terraform\.lock\.hcl$/ },
+  { id: "opentofu", name: "OpenTofu", category: "infrastructure", paths: /\.tofu$/ },
+  { id: "ansible", name: "Ansible", category: "infrastructure", paths: /(^|\/)(ansible\.cfg|playbooks?\/[^/]+\.ya?ml|roles\/[^/]+\/tasks\/main\.ya?ml)$/ },
+  { id: "nginx", name: "Nginx", category: "infrastructure", paths: /(^|\/)nginx[^/]*\.conf$|(^|\/)nginx\/.+\.conf$/ },
+  { id: "apache", name: "Apache HTTP Server", category: "infrastructure", paths: /(^|\/)(\.htaccess|httpd\.conf|apache2\.conf)$/ },
+  { id: "aws", name: "AWS", category: "infrastructure", paths: /(^|\/)(serverless\.ya?ml|cdk\.json|samconfig\.toml|buildspec\.ya?ml|appspec\.ya?ml|\.ebextensions\/)/, text: [[/\.(ya?ml|json|tf)$/, /AWSTemplateFormatVersion|provider\s+"aws"/]] },
+  { id: "gcp", name: "Google Cloud", category: "infrastructure", paths: /^(app\.ya?ml|\.gcloudignore)$|(^|\/)cloudbuild\.ya?ml$/, text: [[/\.tf$/, /provider\s+"google"/]] },
+  { id: "azure", name: "Azure", category: "infrastructure", paths: /\.bicep$|(^|\/)(azure\.ya?ml|host\.json|staticwebapp\.config\.json)$/, text: [[/\.tf$/, /provider\s+"azurerm"/]] },
+  { id: "cloudflare", name: "Cloudflare", category: "infrastructure", paths: /(^|\/)wrangler\.(toml|jsonc?)$/ },
+  // CI/CD
+  { id: "github-actions", name: "GitHub Actions", category: "ci", paths: /^\.github\/workflows\/[^/]+\.ya?ml$|(^|\/)action\.ya?ml$/ },
+  { id: "gitlab-ci", name: "GitLab CI", category: "ci", paths: /(^|\/)\.gitlab-ci\.ya?ml$/ },
+  { id: "jenkins", name: "Jenkins", category: "ci", paths: /(^|\/)Jenkinsfile$/ },
+  { id: "azure-pipelines", name: "Azure Pipelines", category: "ci", paths: /(^|\/)azure-pipelines[^/]*\.ya?ml$/ },
+  { id: "circleci", name: "CircleCI", category: "ci", paths: /^\.circleci\/config\.ya?ml$/ },
+  { id: "bitbucket", name: "Bitbucket Pipelines", category: "ci", paths: /(^|\/)bitbucket-pipelines\.ya?ml$/ },
+  { id: "buildkite", name: "Buildkite", category: "ci", paths: /^\.buildkite\// },
+  { id: "travis", name: "Travis CI", category: "ci", paths: /(^|\/)\.travis\.ya?ml$/ },
+  { id: "cloud-build", name: "Google Cloud Build", category: "ci", paths: /(^|\/)cloudbuild\.ya?ml$/ }
+];
 
 // ../core/src/input/paths.ts
 function normalizeEntryPath(raw) {
@@ -251,13 +918,21 @@ var TEXT_EXT = /* @__PURE__ */ new Set([
   "hcl",
   "lock"
 ]);
-var TEXT_NAMES = /^(dockerfile|makefile|procfile|gemfile|\.gitignore|\.npmrc|\.pypirc|\.netrc|\.env(\..+)?|\.dockerignore|\.editorconfig)$/i;
+var TEXT_NAMES = /^(dockerfile|containerfile|makefile|gnumakefile|procfile|gemfile|pipfile|podfile|cartfile|brewfile|vagrantfile|jenkinsfile|description|workspace|artisan|\.gitignore|\.npmrc|\.pypirc|\.netrc|\.env(\..+)?|\.dockerignore|\.editorconfig|\.htaccess|\.nvmrc|\.node-version|\.yarnrc|go\.(mod|sum|work)|gradle\.lockfile|(package|cartfile)\.resolved|meson\.build|(module|build|workspace)\.bazel)$/i;
 function isTextPath(path) {
   const base2 = path.slice(path.lastIndexOf("/") + 1);
-  return TEXT_NAMES.test(base2) || TEXT_EXT.has(extensionOf(path));
+  return TEXT_NAMES.test(base2) || TEXT_EXT.has(extensionOf(path)) || languageOf(path) !== void 0;
+}
+var LEGACY_NAMES = /^(dockerfile|makefile|procfile|gemfile|\.gitignore|\.npmrc|\.pypirc|\.netrc|\.env(\..+)?|\.dockerignore|\.editorconfig)$/i;
+function isLegacyTextPath(path) {
+  const base2 = path.slice(path.lastIndexOf("/") + 1);
+  return LEGACY_NAMES.test(base2) || TEXT_EXT.has(extensionOf(path));
+}
+function isManifestPath(path) {
+  return PACKAGE_MANAGERS.some((p) => p.manifests.test(path) || p.lockfiles?.test(path));
 }
 function isLockfilePath(path) {
-  return /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|Cargo\.lock|composer\.lock)$/.test(path);
+  return LOCK_PARSERS.some((p) => p.manager !== "pip" && p.file.test(path));
 }
 
 // ../core/src/util/hash.ts
@@ -2776,8 +3451,8 @@ var EditMap = class {
    * @returns {undefined}
    *   Nothing.
    */
-  add(index2, remove, add) {
-    addImplementation(this, index2, remove, add, false);
+  add(index2, remove, add2) {
+    addImplementation(this, index2, remove, add2, false);
   }
   /**
    * Create an edit: but insert `add` before existing additions, instead of
@@ -2792,8 +3467,8 @@ var EditMap = class {
    * @returns {undefined}
    *   Nothing.
    */
-  addBefore(index2, remove, add) {
-    addImplementation(this, index2, remove, add, true);
+  addBefore(index2, remove, add2) {
+    addImplementation(this, index2, remove, add2, true);
   }
   /**
    * Done, change the events.
@@ -2830,22 +3505,22 @@ var EditMap = class {
     this.index.clear();
   }
 };
-function addImplementation(editMap, at, remove, add, before) {
-  if (remove === 0 && add.length === 0) {
+function addImplementation(editMap, at, remove, add2, before) {
+  if (remove === 0 && add2.length === 0) {
     return;
   }
   const existing = editMap.index.get(at);
   if (existing) {
     existing[1] += remove;
     if (before) {
-      add.push(...existing[2]);
-      existing[2] = add;
+      add2.push(...existing[2]);
+      existing[2] = add2;
     } else {
-      existing[2].push(...add);
+      existing[2].push(...add2);
     }
     return;
   }
-  const change = [at, remove, add];
+  const change = [at, remove, add2];
   editMap.map.push(change);
   editMap.index.set(at, change);
 }
@@ -3902,9 +4577,9 @@ var SpliceBuffer = class {
    *   Any removed items.
    */
   splice(start, deleteCount, items) {
-    const count = deleteCount || 0;
+    const count2 = deleteCount || 0;
     this.setCursor(Math.trunc(start));
-    const removed = this.right.splice(this.right.length - count, Number.POSITIVE_INFINITY);
+    const removed = this.right.splice(this.right.length - count2, Number.POSITIVE_INFINITY);
     if (items) chunkedPush(this.left, items);
     return removed.reverse();
   }
@@ -7521,19 +8196,31 @@ function byPath(a, b) {
 var SECRET_PATTERNS = [
   { kind: "github-token", re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/g },
   { kind: "anthropic-key", re: /\bsk-ant-[A-Za-z0-9_-]{32,}\b/g },
-  { kind: "openai-key", re: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b/g },
+  // OpenAI project, service-account and admin keys carry a prefix. Other sk- keys (older OpenAI user keys, and
+  // services that copied the shape, such as sk-or-v1-...) are taken when the value holds at least four digits:
+  // random keys do, while hyphenated words such as CSS class names (sk-button-primary-...) do not. Anthropic keys
+  // (sk-ant-) are their own kind.
+  { kind: "openai-key", re: /\bsk-(?!ant-)(?:(?:proj|svcacct|admin|None)-[A-Za-z0-9_-]{32,}|(?=(?:[A-Za-z_-]*\d){4})[A-Za-z0-9_-]{32,}(?![\w-]))/g },
   { kind: "aws-access-key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { kind: "google-api-key", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { kind: "slack-token", re: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g },
+  // Bot, user, app, refresh and session tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-); refresh, client and legacy
+  // tokens (xoxe-, xoxc-, xoxo-), which start with a number segment, so words such as .xoxo-hugs are not tokens;
+  // and app-level tokens (xapp-1-...).
+  { kind: "slack-token", re: /\b(?:xox[abprs]-[A-Za-z0-9-]{10,}|xox[ceo]-\d+-[A-Za-z0-9-]{10,}|xapp-\d-[A-Za-z0-9-]{20,})\b/g },
   { kind: "stripe-live-key", re: /\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b/g },
   { kind: "private-key", re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/g }
+];
+var MASK_PATTERNS = [
+  ...SECRET_PATTERNS,
+  { kind: "sk-token", re: /\bsk-[A-Za-z0-9_-]{32,}/g },
+  { kind: "slack-like-token", re: /\bxox[a-z]-[A-Za-z0-9-]{10,}/g }
 ];
 function isPlaceholder(value) {
   return /EXAMPLE|x{6,}|X{6,}|\*{4,}|0{12,}|your[_-]?|<[^>]+>|\.\.\./i.test(value) && !/PRIVATE KEY/.test(value);
 }
 function maskSecrets(line) {
   let out = line;
-  for (const { re } of SECRET_PATTERNS) {
+  for (const { re } of MASK_PATTERNS) {
     out = out.replace(re, (m) => m.startsWith("-----") ? "-----BEGIN [MASKED] PRIVATE KEY-----" : `${m.slice(0, 4)}[MASKED]`);
   }
   return out;
@@ -7607,12 +8294,12 @@ function checkRelativeLinks(docs, index2, eligible, extraPartial) {
   const parsed = new Map(sorted.map((d) => [d.path, parseMarkdown(d.text)]));
   for (const doc of sorted) {
     const { links, anchors: ownAnchors } = parsed.get(doc.path);
-    const lines = doc.text.split(/\r\n|\r|\n/);
+    const lines2 = doc.text.split(/\r\n|\r|\n/);
     for (const link of links) {
       const c = classifyUrl(link.url);
       if (c.kind === "external" || c.kind === "empty") continue;
       const location = { path: doc.path, line: link.line, column: link.column };
-      const evidence = truncate(maskSecrets((lines[link.line - 1] ?? "").trim()));
+      const evidence = truncate(maskSecrets((lines2[link.line - 1] ?? "").trim()));
       const base2 = { ruleId: MD003, location, evidence };
       const idOf = (suffix) => `${MD003}-${fnv1a(`${doc.path}:${link.line}:${link.column}:${link.url}:${suffix}`)}`;
       const verification = { messageKey: "md003.verify", params: { path: doc.path, line: link.line } };
@@ -7706,16 +8393,774 @@ function checkRelativeLinks(docs, index2, eligible, extraPartial) {
   };
 }
 
+// ../core/src/rules/notebook.ts
+var JStr = class {
+  constructor(s, line) {
+    this.s = s;
+    this.line = line;
+  }
+};
+var STRING = /"(?:[^"\\\n\r]|\\.)*"/y;
+var NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|-?Infinity|NaN/y;
+var LITERAL = /true|false|null/y;
+function parseJson(text3) {
+  let i = 0;
+  let line = 1;
+  const ws = () => {
+    for (; i < text3.length; i++) {
+      const c = text3[i];
+      if (c === "\n") line++;
+      else if (c !== " " && c !== "	" && c !== "\r") break;
+    }
+  };
+  const sticky = (re) => {
+    re.lastIndex = i;
+    const m = re.exec(text3);
+    if (!m) throw new Error("not JSON");
+    i = re.lastIndex;
+    return m[0];
+  };
+  const value = (depth) => {
+    if (depth > 512) throw new Error("too deep");
+    ws();
+    const c = text3[i];
+    if (c === '"') return new JStr(JSON.parse(sticky(STRING)), line);
+    if (c === "[") {
+      i++;
+      const out = [];
+      ws();
+      if (text3[i] === "]") {
+        i++;
+        return out;
+      }
+      for (; ; ) {
+        out.push(value(depth + 1));
+        ws();
+        if (text3[i] === ",") i++;
+        else if (text3[i] === "]") {
+          i++;
+          return out;
+        } else throw new Error("not JSON");
+      }
+    }
+    if (c === "{") {
+      i++;
+      const out = /* @__PURE__ */ Object.create(null);
+      ws();
+      if (text3[i] === "}") {
+        i++;
+        return out;
+      }
+      for (; ; ) {
+        ws();
+        if (text3[i] !== '"') throw new Error("not JSON");
+        const key = JSON.parse(sticky(STRING));
+        ws();
+        if (text3[i] !== ":") throw new Error("not JSON");
+        i++;
+        out[key] = value(depth + 1);
+        ws();
+        if (text3[i] === ",") i++;
+        else if (text3[i] === "}") {
+          i++;
+          return out;
+        } else throw new Error("not JSON");
+      }
+    }
+    if (c === "t" || c === "f" || c === "n") {
+      const lit = sticky(LITERAL);
+      return lit === "null" ? null : lit === "true";
+    }
+    return Number(sticky(NUMBER));
+  };
+  const v = value(0);
+  ws();
+  if (i < text3.length) throw new Error("not JSON");
+  return v;
+}
+var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof JStr);
+var str = (v) => v instanceof JStr ? v.s : void 0;
+var obj = (v) => isObj(v) ? v : {};
+var PYTHON = /^i?python[23]?$/i;
+var OTHER_KERNEL = /^(?:ir|julia|xcpp|xeus-(?!python)|bash|javascript|tslab|deno|scala|spylon|gophernotes|evcxr|sas|matlab|octave|ijava|java|kotlin|\.net-|sparkmagic|wolfram|ruby|perl|haskell|ocaml|sqlite|postgres|mysql)/i;
+var PYTHON_CELL = /^%%\s*(?:capture|time|timeit|prun|python[23]?|pypy|ipython|debug|memit|mprun|lprun|cache)\b/i;
+var IPYTHON = /^\s*(?:%{1,2}[A-Za-z_!]|!(?!=)|\?{1,2}[\w.]|[\w.[\]()]+\?{1,2}\s*$)/;
+function pythonOnly(lines2) {
+  let depth = 0;
+  let cont = false;
+  let triple = null;
+  let magicCont = false;
+  const out = [];
+  for (const l of lines2) {
+    const t2 = l.text;
+    if (magicCont || depth === 0 && !cont && !triple && IPYTHON.test(t2)) {
+      out.push({ text: "", line: l.line });
+      magicCont = /\\\s*$/.test(t2);
+      continue;
+    }
+    out.push(l);
+    for (let i = 0; i < t2.length; i++) {
+      const c = t2[i];
+      if (triple) {
+        if (c === "\\") i++;
+        else if (t2.startsWith(triple, i)) {
+          i += 2;
+          triple = null;
+        }
+      } else if (c === "#") break;
+      else if (c === '"' || c === "'") {
+        if (t2.startsWith(c.repeat(3), i)) {
+          triple = c.repeat(3);
+          i += 2;
+        } else {
+          for (i++; i < t2.length && t2[i] !== c; i++) if (t2[i] === "\\") i++;
+        }
+      } else if ("([{".includes(c)) depth++;
+      else if (")]}".includes(c)) depth = Math.max(0, depth - 1);
+    }
+    cont = !triple && t2.endsWith("\\");
+  }
+  return out;
+}
+function readNotebook(text3) {
+  let nb;
+  try {
+    nb = parseJson(text3);
+  } catch {
+    return null;
+  }
+  if (!isObj(nb)) return null;
+  const cells = Array.isArray(nb.cells) ? nb.cells : Array.isArray(nb.worksheets) ? nb.worksheets.flatMap((w) => isObj(w) && Array.isArray(w.cells) ? w.cells : []) : null;
+  return cells && { meta: obj(nb.metadata), cells };
+}
+function notebookRun(text3) {
+  const nb = readNotebook(text3);
+  if (!nb) return null;
+  const run = { codeCells: 0 };
+  let highest;
+  nb.cells.forEach((cell, i) => {
+    if (!isObj(cell) || str(cell.cell_type) !== "code") return;
+    run.codeCells++;
+    const src = cell.source ?? cell.input;
+    const first = src instanceof JStr ? src : Array.isArray(src) ? src.find((p) => p instanceof JStr) : void 0;
+    const line = (first ?? cell.cell_type).line;
+    const count2 = cell.execution_count ?? cell.prompt_number;
+    if (typeof count2 === "number" && Number.isFinite(count2)) {
+      if (highest !== void 0 && count2 < highest && !run.outOfOrder) run.outOfOrder = { cell: i + 1, line, count: count2, previous: highest };
+      highest = Math.max(highest ?? count2, count2);
+    }
+    const outputs = Array.isArray(cell.outputs) ? cell.outputs : [];
+    const tags = obj(cell.metadata).tags;
+    const expected = Array.isArray(tags) && tags.some((tag) => str(tag) === "raises-exception");
+    const err = expected ? void 0 : outputs.find((o) => isObj(o) && ["error", "pyerr"].includes(str(o.output_type) ?? ""));
+    if (err && !run.error) run.error = { cell: i + 1, line, ename: isObj(err) && str(err.ename) || "Error" };
+  });
+  return run;
+}
+function notebookCode(text3) {
+  const nb = readNotebook(text3);
+  if (!nb) return { skipped: "unreadable" };
+  const meta = nb.meta;
+  const kernel = obj(meta.kernelspec);
+  const language = str(kernel.language) ?? str(obj(meta.language_info).name) ?? str(obj(meta.jupytext).main_language);
+  if (language !== void 0 ? !PYTHON.test(language) : OTHER_KERNEL.test(str(kernel.name) ?? "")) return { skipped: "language" };
+  const cells = nb.cells;
+  const out = [];
+  for (const cell of cells) {
+    if (!isObj(cell) || str(cell.cell_type) !== "code") continue;
+    const cm = obj(cell.metadata);
+    const cellLanguage = str(cell.language) ?? str(obj(cm.vscode).languageId) ?? str(obj(cm.dotnet_interactive).language) ?? str(obj(cm.polyglot_notebook).kernelName);
+    if (cellLanguage !== void 0 && !PYTHON.test(cellLanguage)) continue;
+    const src = cell.source ?? cell.input;
+    const parts = src instanceof JStr ? [src] : Array.isArray(src) ? src.filter((p) => p instanceof JStr) : [];
+    const lines2 = [];
+    let buf;
+    for (const p of parts) {
+      const pieces = p.s.split(/\r\n|\r|\n/);
+      for (let k = 0; k < pieces.length; k++) {
+        if (k > 0) {
+          lines2.push(buf ?? { text: "", line: p.line });
+          buf = void 0;
+        }
+        if (buf) buf.text += pieces[k];
+        else if (pieces[k] || k < pieces.length - 1) buf = { text: pieces[k], line: p.line };
+      }
+    }
+    if (buf) lines2.push(buf);
+    const first = lines2.find((l) => l.text.trim())?.text.trim() ?? "";
+    if (first.startsWith("%%") && !PYTHON_CELL.test(first)) continue;
+    out.push(...pythonOnly(lines2));
+    out.push({ text: "", line: out.length ? out[out.length - 1].line : 1 });
+  }
+  return { lines: out };
+}
+
+// ../core/src/rules/duplicates.ts
+var LANG = {
+  cs: "cs",
+  java: "jvm",
+  kt: "jvm",
+  groovy: "jvm",
+  gvy: "jvm",
+  js: "js",
+  mjs: "js",
+  cjs: "js",
+  jsx: "js",
+  ts: "js",
+  mts: "js",
+  cts: "js",
+  tsx: "js",
+  vue: "js",
+  svelte: "js",
+  // .pyw is a Python script; .ipynb a notebook, read through its code cells. .pyi stubs repeat their module's declarations by design: not compared.
+  py: "py",
+  pyw: "py",
+  ipynb: "py",
+  go: "go",
+  rs: "rs",
+  php: "php",
+  rb: "rb",
+  swift: "swift",
+  c: "c",
+  h: "c",
+  cpp: "c",
+  cc: "c",
+  cxx: "c",
+  "c++": "c",
+  hpp: "c",
+  hh: "c",
+  hxx: "c",
+  ipp: "c",
+  inl: "c",
+  mm: "c",
+  dart: "dart",
+  scala: "scala",
+  sbt: "scala",
+  zig: "zig",
+  sol: "sol",
+  hlsl: "shader",
+  fx: "shader",
+  fxh: "shader",
+  usf: "shader",
+  ush: "shader",
+  glsl: "shader",
+  vert: "shader",
+  frag: "shader",
+  geom: "shader",
+  comp: "shader",
+  tesc: "shader",
+  tese: "shader",
+  wgsl: "shader",
+  sh: "sh",
+  bash: "sh",
+  zsh: "sh",
+  ksh: "sh",
+  fish: "sh",
+  pl: "perl",
+  pm: "perl",
+  t: "perl",
+  r: "r",
+  jl: "julia",
+  ex: "elixir",
+  exs: "elixir",
+  ps1: "ps",
+  psm1: "ps",
+  gd: "gd",
+  sql: "sql",
+  ddl: "sql",
+  pks: "sql",
+  pkb: "sql",
+  pls: "sql",
+  plb: "sql",
+  plsql: "sql",
+  lua: "lua",
+  hs: "hs",
+  erl: "erl",
+  hrl: "erl",
+  vb: "vb"
+};
+var CODE_EXT = new Set(Object.keys(LANG));
+var DUP_WINDOW = 6;
+var MAX_FINDINGS = 50;
+var GENERATED_NAME = /\.bundle\.[cm]?js$/i;
+var GENERATED_HEADER = /\b(?:generated by|auto-?generated|do not edit|@generated|this file (?:is|was) (?:auto-?)?generated|code generated by)\b/i;
+var SQL_DUMP = /\b(?:PostgreSQL database dump|MySQL dump)\b/;
+function isGeneratedFile(path, text3) {
+  const head = text3.slice(0, 600);
+  return GENERATED_NAME.test(path) || GENERATED_HEADER.test(head) || LANG[extensionOf(path)] === "sql" && SQL_DUMP.test(head);
+}
+var isNotebookCheckpoint = (path) => /(^|\/)\.ipynb_checkpoints\//.test(path);
+function isComparedPath(path) {
+  return CODE_EXT.has(extensionOf(path)) && !/\.min\.(js|css)$/.test(path) && !/(^|\/)(vendor|dist|build)\//.test(path) && !isNotebookCheckpoint(path);
+}
+var COMPARED_ONLY = /* @__PURE__ */ new Set(["pyw", "ipynb"]);
+function isCodePath(path) {
+  return isComparedPath(path) && !COMPARED_ONLY.has(extensionOf(path));
+}
+var LEGACY = { line: /^(?:\/\/|#|\*)/, block: [/^\/\*/, /\*\//] };
+var C_STYLE = { line: /^\/\//, block: [/^\/\*/, /\*\//] };
+var C_NESTED = { ...C_STYLE, nest: ["/*", "*/"] };
+var HASH = { line: /^#/ };
+var STYLE = {
+  c: C_STYLE,
+  dart: C_NESTED,
+  scala: C_NESTED,
+  zig: C_STYLE,
+  sol: C_STYLE,
+  shader: C_STYLE,
+  sh: HASH,
+  r: HASH,
+  elixir: HASH,
+  gd: HASH,
+  // POD documentation runs from a =word line to =cut.
+  perl: { line: /^#/, block: [/^=[a-zA-Z]/, /^=cut\b/] },
+  julia: { line: /^#(?!=)/, block: [/^#=/, /=#/], nest: ["#=", "=#"] },
+  ps: { line: /^#(?!<)/, block: [/^<#/, /#>/] },
+  // Standard -- and /* */, and MySQL's #.
+  sql: { line: /^(?:--|#)/, block: [/^\/\*/, /\*\//] },
+  lua: { line: /^--(?!\[=*\[)/, block: [/^--\[=*\[/, /\]=*\]/] },
+  // In Haskell -- followed by a symbol (-->, --|) is an operator, not a comment.
+  hs: { line: /^-{2,}(?![!#$%&*+./<=>?@\\^|~:])/, block: [/^\{-/, /-\}/], nest: ["{-", "-}"] },
+  erl: { line: /^%/ },
+  vb: { line: /^(?:'|rem\b)/i }
+};
+var KEYWORD_ONLY = /^(?:end|fi|done|esac|then|do|else|begin|next(?:\s+\w+)?|loop|wend|end\s+(?:if|sub|function|class|module|select|while|try|property|namespace|loop|with|using|enum|interface|structure|get|set|operator|event|synclock|addhandler|removehandler|raiseevent|case))\b[\s;.,)\]}]*$/i;
+var KEYWORD_LANGS = /* @__PURE__ */ new Set(["sh", "julia", "elixir", "sql", "lua", "erl", "vb"]);
+var BRACE_ENUM = /* @__PURE__ */ new Set(["cs", "jvm", "js", "rs", "php", "swift", "c", "dart", "scala", "sol"]);
+var IMPORT_LINE = {
+  cs: /^(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>, ]+)?\s*;$|^namespace\s+[\w.]+\s*;?$|^extern\s+alias\s+\w+\s*;$/,
+  jvm: /^(?:import|package)\s+(?:static\s+)?[\w.*`]+(?:\s+as\s+\w+)?\s*;?$/,
+  js: /^import\s+(?:type\s+)?(?:[\w*{}\s,$]+\s+from\s+)?['"][^'"]+['"]\s*(?:(?:with|assert)\s*\{[^}]*\})?\s*;?$|^export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+['"][^'"]+['"]\s*;?$|^(?:const|let|var)\s+[\w${}\s,:]+=\s*require\(\s*['"][^'"]+['"]\s*\)\s*;?$/,
+  // An opening "from x import (" is IMPORT_BLOCK below (until 2026.12.14 it matched here, so the names after it were compared as code).
+  py: /^(?:from\s+[\w.]+\s+)?import\s+[\w.*, ]+(?:\s+as\s+\w+)?$|^from\s+[\w.]+\s+import\s+\([^()]*\)$/,
+  go: /^package\s+\w+$|^import\s+(?:[\w.]+\s+)?"[^"]+"$/,
+  rs: /^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;$|^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;$|^extern\s+crate\s+\w+(?:\s+as\s+\w+)?\s*;$/,
+  php: /^(?:namespace|use)\s+[\w\\]+(?:\s+as\s+\w+)?\s*;$|^(?:require|include)(?:_once)?\b.*;$/,
+  rb: /^require(?:_relative)?\s*\(?\s*['"][^'"]+['"]\s*\)?$/,
+  swift: /^(?:@testable\s+)?import\s+(?:\w+\s+)?[\w.]+$/,
+  c: /^#\s*(?:include|import|include_next|using)\b|^#\s*pragma\s+once\b|^using\s+namespace\s+[\w:]+\s*;$|^using\s+[\w:]+\s*;$|^(?:export\s+)?(?:import|module)\s+[\w.:<>"]+\s*;$/,
+  dart: /^(?:import|export|part)\s+['"][^'"]+['"].*;$|^(?:part\s+of|library)\b[^;]*;$/,
+  scala: /^(?:import|package)\s+[\w.`]+(?:\.(?:\{[^}]*\}|_|\*))?(?:\s+as\s+\w+)?\s*;?$/,
+  zig: /^(?:pub\s+)?const\s+\w+\s*=\s*@import\(\s*"[^"]+"\s*\)(?:\.[\w.]+)?\s*;$/,
+  sol: /^import\s+[^;]+;$|^pragma\s+[^;]+;$/,
+  shader: /^#\s*(?:include|import|version|extension|pragma)\b|^(?:enable|requires)\s+[\w, ]+;$/,
+  sh: /^(?:source|\.)\s+\S+$|^set\s+-[a-zA-Z]+(?:\s+\w+)?$/,
+  perl: /^(?:use|no|require)\s+[\w:]+(?:\s+[^;]*)?;$|^package\s+[\w:]+\s*;$/,
+  r: /^(?:library|require|requireNamespace|source)\s*\([^)]*\)\s*;?$/,
+  julia: /^(?:using|import)\s+[\w.:, ]+$|^include\(\s*"[^"]+"\s*\)$|^module\s+\w+$/,
+  elixir: /^(?:import|alias|require|use)\s+[\w.]+(?:[,\s].*)?$|^defmodule\s+[\w.]+\s+do$/,
+  ps: /^(?:Import-Module|using\s+(?:module|namespace|assembly))\s+\S.*$|^\.\s+\S+\.ps(?:m)?1$|^#requires\b/i,
+  gd: /^(?:extends|class_name)\s+\w+.*$|^(?:const|var)\s+\w+\s*=\s*(?:pre)?load\(\s*"[^"]+"\s*\)$/,
+  sql: /^use\s+[\w.`"[\]]+\s*;$|^set\s+(?:search_path|names)\b[^;]*;$/i,
+  lua: /^(?:local\s+[\w, ]+\s*=\s*)?require\s*\(?\s*['"][^'"]+['"]\s*\)?(?:\.\w+)*$/,
+  hs: /^import\s+(?:qualified\s+)?[\w.]+(?:\s+(?:qualified|as|hiding)\b.*|\s*\(.*\))?$|^module\s+[\w.]+(?:\s*\(.*\))?\s+where$/,
+  erl: /^-(?:module|include|include_lib|import|export|behaviour|behavior)\s*\(.*\)\s*\.$/,
+  vb: /^(?:Imports|Option\s+(?:Strict|Explicit|Infer|Compare))\b.*$/i
+};
+var IMPORT_BLOCK = {
+  js: [/^(?:import|export)\s+(?:type\s+)?\{[^}]*$/, /\}/],
+  py: [/^from\s+[\w.]+\s+import\s+\([^()]*$/, /\)\s*$/],
+  go: [/^import\s+\($/, /^\)$/],
+  rs: [/^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]*\{[^}]*$/, /\}\s*;\s*$/],
+  scala: [/^import\s+[\w.`]+\.\{[^}]*$/, /\}/],
+  elixir: [/^alias\s+[\w.]+\.\{[^}]*$/, /\}/],
+  erl: [/^-export\s*\(\s*\[[^\]]*$/, /\]\s*\)\s*\.$/],
+  perl: [/^use\s+[\w:]+\s+qw\s*[([{/][^)\]}/]*$/, /[)\]}/]\s*;$/],
+  sol: [/^import\s*\{[^}]*$/, /\}.*;\s*$/],
+  dart: [/^(?:import|export)\s+['"][^'"]+['"][^;]*$/, /;\s*$/]
+};
+var HS_HEAD = /^(?:import|module)\s/;
+var parenDepth = (t2) => {
+  const code2 = t2.replace(/\s--(?![!#$%&*+./<=>?@\\^|~:]).*$/, "");
+  return (code2.match(/\(/g) ?? []).length - (code2.match(/\)/g) ?? []).length;
+};
+var count = (t2, token) => t2.split(token).length - 1;
+var enumHead = (t2) => t2.replace(/\/\/.*$/, "").replace(/__attribute__\s*\(\(.*?\)\)|\[\[.*?\]\]|__declspec\s*\(.*?\)/g, "").split("{")[0];
+var ENUM_DECL = /^(?:(?:typedef|public|private|protected|internal|export|declare|const|pub(?:\([^)]*\))?|sealed|abstract|static|final|open|indirect|fileprivate)\s+)*enum\b\s*(?:(?:class|struct)\s+)?(?:[A-Za-z_]\w*|(?=\{))/;
+var PY_ENUM = /^class\s+\w+\s*\([^)]*\b(?:Enum|IntEnum|StrEnum|Flag|IntFlag)\b[^)]*\)\s*:/;
+function meaningful(text3, path, lineOf3) {
+  const lang = LANG[extensionOf(path)];
+  const style = lang && STYLE[lang] || LEGACY;
+  const out = [];
+  let inBlock = false;
+  let nestDepth = 0;
+  let importEnd = null;
+  let enumDepth = -1;
+  let enumNeedsBrace = false;
+  let pyEnumIndent = -1;
+  let hsDepth = 0;
+  let hsAfterImport = false;
+  text3.split(/\r\n|\r|\n/).forEach((raw, i) => {
+    let t2 = raw.trim();
+    if (inBlock) {
+      if (style.nest) {
+        nestDepth += count(t2, style.nest[0]) - count(t2, style.nest[1]);
+        if (nestDepth <= 0) inBlock = false;
+      } else if (style.block[1].test(t2)) inBlock = false;
+      return;
+    }
+    const open = style.block && style.block[0].exec(t2);
+    if (open) {
+      if (style.nest) {
+        nestDepth = count(t2, style.nest[0]) - count(t2, style.nest[1]);
+        inBlock = nestDepth > 0;
+      } else if (!style.block[1].test(style === LEGACY ? t2 : t2.slice(open[0].length))) inBlock = true;
+      return;
+    }
+    if (lang === "hs") {
+      const indented = /^\s/.test(raw);
+      if (hsDepth > 0 && t2 && !indented) hsDepth = 0;
+      if (hsDepth > 0) {
+        hsDepth += parenDepth(t2);
+        return;
+      }
+      if (t2 && (HS_HEAD.test(t2) || hsAfterImport && indented && /^[(,)]/.test(t2))) {
+        hsAfterImport = true;
+        hsDepth = Math.max(0, parenDepth(t2));
+        return;
+      }
+      if (t2 && !style.line.test(t2)) hsAfterImport = false;
+    }
+    if (pyEnumIndent >= 0) {
+      if (!t2 || raw.search(/\S/) > pyEnumIndent) return;
+      pyEnumIndent = -1;
+    }
+    if (importEnd) {
+      if (importEnd.test(t2)) importEnd = null;
+      return;
+    }
+    if (enumDepth === 0 && enumNeedsBrace && t2 && !t2.startsWith("{") && !style.line.test(t2)) {
+      enumDepth = -1;
+      enumNeedsBrace = false;
+    }
+    if (enumDepth >= 0) {
+      const opened = enumDepth > 0 || t2.includes("{");
+      enumDepth += (t2.match(/\{/g) ?? []).length - (t2.match(/\}/g) ?? []).length;
+      if (opened && enumDepth <= 0) enumDepth = -1;
+      if (opened) enumNeedsBrace = false;
+      return;
+    }
+    if (!t2 || style.line.test(t2)) return;
+    if (lang && KEYWORD_LANGS.has(lang) && KEYWORD_ONLY.test(t2)) return;
+    if (lang) {
+      if (IMPORT_LINE[lang].test(t2)) return;
+      const block = IMPORT_BLOCK[lang];
+      if (block && block[0].test(t2)) {
+        importEnd = block[1];
+        return;
+      }
+      if (lang === "py" && PY_ENUM.test(t2)) {
+        pyEnumIndent = raw.search(/\S/);
+        return;
+      }
+      if (BRACE_ENUM.has(lang) && ENUM_DECL.test(t2) && (style === LEGACY || !/[;(=]/.test(enumHead(t2)))) {
+        const depth = (t2.match(/\{/g) ?? []).length - (t2.match(/\}/g) ?? []).length;
+        enumDepth = t2.includes("{") && depth <= 0 ? -1 : depth;
+        enumNeedsBrace = style !== LEGACY && !t2.includes("{");
+        return;
+      }
+    }
+    t2 = t2.replace(/\s+/g, " ");
+    if (t2.replace(/[\s{}()[\];,]/g, "").length <= 2) return;
+    out.push({ norm: t2, line: lineOf3 ? lineOf3[i] : i + 1 });
+  });
+  return out;
+}
+function checkDuplicateCode(docs) {
+  const unverified = [];
+  const sources = [];
+  for (const d of docs.filter((x) => isComparedPath(x.path))) {
+    if (extensionOf(d.path) !== "ipynb") {
+      sources.push({ path: d.path, code: d.text, raw: d.text });
+      continue;
+    }
+    const nb = notebookCode(d.text);
+    if ("skipped" in nb) unverified.push({ location: { path: d.path, line: 1, column: 1 }, target: d.path, resolved: d.path, reasonKey: `dup001.unverified.notebook.${nb.skipped}` });
+    else sources.push({ path: d.path, code: nb.lines.map((l) => l.text).join("\n"), raw: d.text, lineOf: nb.lines.map((l) => l.line) });
+  }
+  const generated = sources.filter((s) => isGeneratedFile(s.path, s.code)).sort((a, b) => a.path < b.path ? -1 : 1);
+  const files = sources.filter((s) => !isGeneratedFile(s.path, s.code) && !s.code.split("\n").some((l) => l.length > 500)).sort((a, b) => a.path < b.path ? -1 : 1).map((s) => ({ path: s.path, lines: meaningful(s.code, s.path, s.lineOf) }));
+  const codeLines = files.reduce((n, f) => n + f.lines.length, 0);
+  const keyAt = (f, i) => i + DUP_WINDOW <= f.lines.length ? f.lines.slice(i, i + DUP_WINDOW).map((l) => l.norm).join("\n") : null;
+  const windows = /* @__PURE__ */ new Map();
+  files.forEach((f, fi) => {
+    for (let i = 0; i + DUP_WINDOW <= f.lines.length; i++) {
+      const k = keyAt(f, i);
+      const list2 = windows.get(k) ?? [];
+      if (!list2.some((o) => o.f === fi && Math.abs(o.i - i) < DUP_WINDOW)) list2.push({ f: fi, i });
+      windows.set(k, list2);
+    }
+  });
+  const covered = /* @__PURE__ */ new Set();
+  const dupLines = /* @__PURE__ */ new Set();
+  const groups = [];
+  const starts = [...windows.entries()].filter(([, occ]) => occ.length > 1).sort(([, a], [, b]) => a[0].f - b[0].f || a[0].i - b[0].i);
+  for (const [, occ] of starts) {
+    if (covered.has(`${occ[0].f}:${occ[0].i}`)) continue;
+    let len = DUP_WINDOW;
+    for (; ; ) {
+      const next = occ.map((o) => keyAt(files[o.f], o.i + len - DUP_WINDOW + 1));
+      if (next.some((k) => k === null) || new Set(next).size !== 1) break;
+      if (occ.some((o, x) => occ.some((p, y) => x !== y && o.f === p.f && o.i < p.i && o.i + len + 1 > p.i))) break;
+      len++;
+    }
+    for (const o of occ) for (let k = 0; k <= len - DUP_WINDOW; k++) covered.add(`${o.f}:${o.i + k}`);
+    for (const o of occ) for (let k = 0; k < len; k++) dupLines.add(`${o.f}:${o.i + k}`);
+    groups.push(occ.map((o) => ({ f: o.f, from: o.i, to: o.i + len - 1 })));
+  }
+  const overlaps = (a, b) => a.f === b.f && a.from <= b.to && b.from <= a.to;
+  const clusters = [];
+  for (const g of groups) {
+    const hits = clusters.filter((c) => c.blocks.some((b) => g.some((x) => overlaps(b, x))));
+    const target = hits[0] ?? { blocks: [], merged: false };
+    if (!hits.length) clusters.push(target);
+    for (const other of hits.slice(1)) {
+      target.blocks.push(...other.blocks);
+      clusters.splice(clusters.indexOf(other), 1);
+    }
+    if (hits.length) target.merged = true;
+    target.blocks.push(...g);
+    const merged = [];
+    for (const b of [...target.blocks].sort((x, y) => x.f - y.f || x.from - y.from)) {
+      const last = merged[merged.length - 1];
+      if (last && last.f === b.f && b.from <= last.to) last.to = Math.max(last.to, b.to);
+      else merged.push({ ...b });
+    }
+    target.blocks = merged;
+  }
+  const findings = [];
+  for (const c of clusters) {
+    if (findings.length >= MAX_FINDINGS) break;
+    const locs = c.blocks.map((b) => {
+      const f = files[b.f];
+      return { path: f.path, line: f.lines[b.from].line, column: 1, end: f.lines[b.to].line };
+    });
+    const first = c.blocks[0];
+    const len = first.to - first.from + 1;
+    const head = locs[0];
+    const uneven = c.merged && c.blocks.some((b) => b.to - b.from !== first.to - first.from);
+    findings.push({
+      id: `DUP-001-${fnv1a(locs.map((l) => `${l.path}:${l.line}`).join("|") + `:${len}`)}`,
+      ruleId: "DUP-001",
+      severity: "low",
+      confidence: "high",
+      messageKey: uneven ? "dup001.blockOverlap" : "dup001.block",
+      params: { lines: len, copies: locs.length, range: `${head.line}-${head.end}` },
+      location: { path: head.path, line: head.line, column: 1 },
+      evidence: truncate(maskSecrets(files[first.f].lines[first.from].norm)),
+      recommendation: { messageKey: "dup001.fix", params: { copies: locs.length } },
+      verification: { messageKey: "dup.verify", params: { path: head.path, line: head.line } },
+      related: locs.slice(1).map(({ path, line, column }) => ({ path, line, column }))
+    });
+  }
+  if (generated.length) {
+    const first = generated[0];
+    findings.push({
+      id: `DUP-001-${fnv1a(`generated:${generated.map((g) => g.path).join("|")}`)}`,
+      ruleId: "DUP-001",
+      severity: "info",
+      confidence: "high",
+      messageKey: "dup001.generated",
+      params: { count: generated.length, examples: generated.slice(0, 3).map((g) => g.path).join(", ") + (generated.length > 3 ? ", \u2026" : "") },
+      location: { path: first.path, line: 1, column: 1 },
+      evidence: truncate(maskSecrets((first.code.split(/\r?\n/).find((l) => l.trim()) ?? "").trim())),
+      recommendation: { messageKey: "dup001.generated.fix", params: {} },
+      verification: { messageKey: "dup.verify", params: { path: first.path, line: 1 } }
+    });
+  }
+  return {
+    metrics: { codeLines, duplicatedLines: dupLines.size },
+    rule: {
+      ruleId: "DUP-001",
+      status: files.length === 0 && !findings.length ? "skipped" : findings.length ? "fail" : "pass",
+      eligible: files.length + unverified.length,
+      inspected: files.length,
+      findings,
+      unverified,
+      reason: files.length ? clusters.length > MAX_FINDINGS ? "dup.reason.capped" : null : "dup.reason.noCode",
+      scopeKey: "dup001.scope"
+    }
+  };
+}
+
+// ../core/src/stack/support.ts
+var CAPABILITIES = [
+  { id: "secrets", rules: "SEC-001", common: true },
+  { id: "duplicates", rules: "DUP-001" },
+  { id: "imports", rules: "ARC-001, ARC-002" }
+];
+var V = "verified";
+var P = "partial";
+var EXTRA = {
+  javascript: { duplicates: V, imports: V },
+  typescript: { duplicates: V, imports: V },
+  vue: { duplicates: V, imports: V },
+  svelte: { duplicates: V, imports: V },
+  // ARC in the frontmatter and processed <script> tags (packages/core/src/rules/architecture.ts astroScriptText).
+  astro: { imports: V },
+  python: { duplicates: P, imports: P },
+  // Code cells of Python notebooks (packages/core/src/rules/notebook.ts).
+  jupyter: { duplicates: V },
+  java: { duplicates: V },
+  kotlin: { duplicates: P },
+  csharp: { duplicates: P },
+  go: { duplicates: V },
+  rust: { duplicates: V },
+  php: { duplicates: P },
+  ruby: { duplicates: P },
+  swift: { duplicates: V },
+  // 0.5.0: DUP-001 with each language's own comment syntax (packages/core/src/rules/duplicates.ts).
+  c: { duplicates: V },
+  cpp: { duplicates: V },
+  objc: { duplicates: P },
+  dart: { duplicates: V },
+  scala: { duplicates: P },
+  groovy: { duplicates: P },
+  lua: { duplicates: P },
+  r: { duplicates: P },
+  julia: { duplicates: V },
+  elixir: { duplicates: P },
+  erlang: { duplicates: V },
+  haskell: { duplicates: P },
+  zig: { duplicates: P },
+  perl: { duplicates: V },
+  solidity: { duplicates: V },
+  gdscript: { duplicates: V },
+  hlsl: { duplicates: V },
+  glsl: { duplicates: V },
+  wgsl: { duplicates: V },
+  sql: { duplicates: V },
+  plsql: { duplicates: V },
+  shell: { duplicates: V },
+  powershell: { duplicates: P },
+  vbnet: { duplicates: V }
+};
+var LANGUAGE_SUPPORT = Object.fromEntries(
+  LANGUAGES.map((l) => [l.id, { secrets: V, ...EXTRA[l.id] }])
+);
+function capabilitiesFor(languageId) {
+  const row = LANGUAGE_SUPPORT[languageId] ?? {};
+  return CAPABILITIES.filter((c) => !c.common && row[c.id]).map((c) => c.id);
+}
+var PACKAGE_SUPPORT = Object.fromEntries(
+  PACKAGE_MANAGERS.map((p) => [p.id, LOCK_PARSERS.some((lp) => lp.manager === p.id) ? ["detect", "exactVersions", "vulnerabilities"] : ["detect"]])
+);
+
+// ../core/src/stack/detect.ts
+var MAX_MODULES = 100;
+var PROGRAM_GROUPS = /* @__PURE__ */ new Set(["code", "script", "shader", "query"]);
+var MAX_EVIDENCE = 3;
+var SKIP_DIR = /(^|\/)(node_modules|vendor|bower_components|\.git|dist|build|out|target|bin|obj|\.venv|venv|__pycache__|Pods|Carthage|\.gradle|\.dart_tool)\//;
+function depNames(path, text3) {
+  if (!/(^|\/)(package\.json|deno\.jsonc?|composer\.json)$/.test(path)) return [];
+  try {
+    const json = JSON.parse(text3);
+    const keys = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "require", "require-dev", "imports"];
+    return keys.flatMap((k) => json[k] && typeof json[k] === "object" ? Object.keys(json[k]) : []).map((n) => n.replace(/^(npm:|jsr:)/, ""));
+  } catch {
+    return [];
+  }
+}
+var matchDep = (want, have) => want.endsWith("*") ? have.startsWith(want.slice(0, -1)) : have === want;
+function detectStack(files, docs) {
+  const own3 = files.filter((p) => !SKIP_DIR.test(p)).sort();
+  const ownDocs = docs.filter((d) => !SKIP_DIR.test(d.path));
+  const langCount = /* @__PURE__ */ new Map();
+  for (const p of own3) {
+    const lang = languageOf(p);
+    if (lang) langCount.set(lang.id, (langCount.get(lang.id) ?? 0) + 1);
+  }
+  let detectedOnly = 0;
+  const languages = LANGUAGES.filter((l) => langCount.has(l.id)).map((l) => {
+    const checks = capabilitiesFor(l.id);
+    if (checks.length === 0 && PROGRAM_GROUPS.has(l.group)) detectedOnly += langCount.get(l.id);
+    return { id: l.id, name: l.name, files: langCount.get(l.id), group: l.group, checks };
+  }).sort((a, b) => b.files - a.files || (a.id < b.id ? -1 : 1));
+  const dirOf6 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : ".";
+  const pyTools = /* @__PURE__ */ new Map();
+  for (const d of ownDocs.filter((x) => /(^|\/)pyproject\.toml$/.test(x.path)))
+    for (const tool2 of new Set([...d.text.matchAll(/^\[tool\.(poetry|pdm|uv)\b/gm)].map((m) => m[1]))) pyTools.set(tool2, [...pyTools.get(tool2) ?? [], d.path]);
+  const claimedPyproject = new Set([...pyTools.values()].flat());
+  const jsOwner = /* @__PURE__ */ new Set();
+  for (const d of ownDocs.filter((x) => /(^|\/)package\.json$/.test(x.path))) {
+    const m = /"packageManager"\s*:\s*"(pnpm|yarn|bun)@/.exec(d.text);
+    if (m) jsOwner.add(m[1]);
+  }
+  const moduleManagers = /* @__PURE__ */ new Map();
+  const packageManagers = [];
+  for (const pm of PACKAGE_MANAGERS) {
+    let manifests = own3.filter((p) => pm.manifests.test(p));
+    const lockfiles = pm.lockfiles ? own3.filter((p) => pm.lockfiles.test(p)) : [];
+    if (pm.id === "pyproject") manifests = manifests.filter((p) => !claimedPyproject.has(p));
+    manifests.push(...pyTools.get(pm.id) ?? []);
+    if (manifests.length + lockfiles.length === 0) continue;
+    if (["pnpm", "yarn", "bun"].includes(pm.id)) jsOwner.add(pm.id);
+    const nested2 = ["cmake", "meson", "bazel"].includes(pm.id);
+    const dirs = [...new Set(manifests.map(dirOf6))];
+    const all2 = new Set(dirs);
+    for (const dir of dirs) {
+      if (nested2 && dir !== "." && (all2.has(".") || dir.split("/").slice(0, -1).some((_, i, parts) => all2.has(parts.slice(0, i + 1).join("/"))))) continue;
+      if (!moduleManagers.has(dir)) moduleManagers.set(dir, /* @__PURE__ */ new Set());
+      moduleManagers.get(dir).add(pm.id);
+    }
+    packageManagers.push({
+      id: pm.id,
+      name: pm.name,
+      evidence: [...lockfiles, ...manifests].slice(0, MAX_EVIDENCE),
+      manifests: manifests.length,
+      lockfiles: lockfiles.length,
+      // DEP-001 reads exact versions when a file one of its parsers knows is present (go.mod is a manifest).
+      exactVersions: LOCK_PARSERS.some((lp) => lp.manager === pm.id && [...lockfiles, ...manifests].some((p) => lp.file.test(p)))
+    });
+  }
+  const npm = packageManagers.find((x) => x.id === "npm");
+  if (npm && jsOwner.size > 0) {
+    if (npm.lockfiles === 0) packageManagers.splice(packageManagers.indexOf(npm), 1);
+    const owner = [...jsOwner].sort()[0];
+    const npmLockDirs = new Set(own3.filter((p) => /(^|\/)(package-lock\.json|npm-shrinkwrap\.json)$/.test(p)).map(dirOf6));
+    for (const [dir, m] of moduleManagers) if (!npmLockDirs.has(dir) && m.delete("npm")) m.add(owner);
+  }
+  const deps = ownDocs.flatMap((d) => depNames(d.path, d.text).map((name) => ({ name, path: d.path })));
+  const found = { framework: [], database: [], infrastructure: [], ci: [] };
+  for (const t2 of TECHNOLOGIES) {
+    const evidence = /* @__PURE__ */ new Set();
+    if (t2.paths) {
+      for (const p of own3) if (t2.paths.test(p) && evidence.size < MAX_EVIDENCE) evidence.add(p);
+    }
+    if (t2.deps) {
+      for (const d of deps) if (t2.deps.some((w) => matchDep(w, d.name)) && evidence.size < MAX_EVIDENCE) evidence.add(d.path);
+    }
+    if (t2.text) {
+      for (const [pathRe, textRe] of t2.text)
+        for (const d of ownDocs) if (evidence.size < MAX_EVIDENCE && !evidence.has(d.path) && pathRe.test(d.path) && textRe.test(d.text)) evidence.add(d.path);
+    }
+    if (evidence.size) found[t2.category].push({ id: t2.id, name: t2.name, evidence: [...evidence].sort() });
+  }
+  const modules = [...moduleManagers.entries()].map(([path, m]) => ({ path, managers: [...m].sort() })).sort((a, b) => a.path === "." ? -1 : b.path === "." ? 1 : a.path < b.path ? -1 : 1);
+  return {
+    languages,
+    packageManagers,
+    frameworks: found.framework,
+    databases: found.database,
+    infrastructure: found.infrastructure,
+    ci: found.ci,
+    modules: modules.slice(0, MAX_MODULES),
+    modulesTotal: modules.length,
+    detectedOnly
+  };
+}
+
 // ../core/src/rules/secrets.ts
 function checkSecrets(docs, eligible, extraPartial) {
   const findings = [];
   for (const doc of [...docs].sort((a, b) => a.path < b.path ? -1 : 1)) {
-    const lines = doc.text.split(/\r\n|\r|\n/);
-    lines.forEach((line, i) => {
+    const lines2 = doc.text.split(/\r\n|\r|\n/);
+    lines2.forEach((line, i) => {
       for (const { kind, re } of SECRET_PATTERNS) {
         re.lastIndex = 0;
         for (const m of line.matchAll(re)) {
           if (isPlaceholder(m[0]) || isPlaceholder(line.slice(Math.max(0, (m.index ?? 0) - 12), (m.index ?? 0) + m[0].length + 12))) continue;
+          if (kind === "private-key" && placeholderKeyBody(line.slice((m.index ?? 0) + m[0].length), lines2.slice(i + 1))) continue;
           const column = (m.index ?? 0) + 1;
           findings.push({
             // Never derived from the secret value itself.
@@ -7744,6 +9189,14 @@ function checkSecrets(docs, eligible, extraPartial) {
     reason: eligible === 0 ? "sec.reason.noText" : extraPartial || docs.length < eligible ? "sec.reason.partial" : null,
     scopeKey: "sec001.scope"
   };
+}
+var PLACEHOLDER_BODY = /^(?:\.{3,}|…|<[^>]*>|\[[^\]]*\]|-----END [A-Z ]*PRIVATE KEY-----)$/;
+function placeholderKeyBody(rest, next) {
+  const escaped = /^\s*\\[rn]/.test(rest);
+  const body = escaped ? rest.replace(/^(?:\\[rn]|\s)+/, "") : next.find((l) => l.trim()) ?? "";
+  let first = (body.trim().split(/\\[rn]/)[0] ?? "").trim();
+  while (first && `"'\`,;`.includes(first[first.length - 1])) first = first.slice(0, -1);
+  return PLACEHOLDER_BODY.test(first.trim());
 }
 var SENSITIVE = [
   { kind: "env-file", test: (b) => /^\.env(\..+)?$/.test(b) && !/\.(example|sample|template|dist|defaults)$/i.test(b) },
@@ -7774,9 +9227,9 @@ var PUBLIC_ENV = /^(PUBLIC_|NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_|REACT_APP_|NUXT_PUBL
 var TEST_DIR = /(^|\/)(test|tests|__tests__|spec|fixtures?|testdata|examples?|samples?)\//i;
 function holdsNothingSecret(kind, text3) {
   if (text3 === void 0) return false;
-  const lines = text3.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith(";"));
+  const lines2 = text3.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith(";"));
   if (kind === "env-file") {
-    return lines.every((l) => {
+    return lines2.every((l) => {
       const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(l);
       if (!m) return true;
       const value = m[2].replace(/^["']|["']$/g, "").trim();
@@ -7784,7 +9237,7 @@ function holdsNothingSecret(kind, text3) {
     });
   }
   if (kind === "package-auth") {
-    return !lines.some((l) => {
+    return !lines2.some((l) => {
       const m = /(?:_auth(?:Token)?|_password|password|username|token)\s*[:=]\s*(.*)$/i.exec(l);
       return m !== null && m[1].trim() !== "" && !/^["']?\$\{[A-Za-z_][A-Za-z0-9_]*\}["']?$/.test(m[1].trim());
     });
@@ -7866,8 +9319,8 @@ function parseMcpConfig(path, text3) {
   } catch (err) {
     return { servers: [], error: err instanceof Error ? err.message : "invalid JSON" };
   }
-  const obj = json ?? {};
-  const map = obj.mcpServers ?? obj.servers ?? obj.mcp?.servers;
+  const obj2 = json ?? {};
+  const map = obj2.mcpServers ?? obj2.servers ?? obj2.mcp?.servers;
   if (!map || typeof map !== "object") return { servers: [], error: null };
   return { servers: Object.entries(map).map(([name, v]) => ({ name, ...v ?? {} })), error: null };
 }
@@ -7881,7 +9334,7 @@ function checkMcp(docs) {
   const configs = docs.filter((d) => isMcpConfigPath(d.path)).sort((a, b) => a.path < b.path ? -1 : 1);
   const f1 = [];
   const f2 = [];
-  const lines = (doc) => doc.text.split(/\r\n|\r|\n/);
+  const lines2 = (doc) => doc.text.split(/\r\n|\r|\n/);
   const push2 = (list2, ruleId, doc, line, key, params, severity2, suffix) => {
     list2.push({
       id: `${ruleId}-${fnv1a(`${doc.path}:${line}:${suffix}`)}`,
@@ -7891,7 +9344,7 @@ function checkMcp(docs) {
       messageKey: key,
       params,
       location: { path: doc.path, line, column: 1 },
-      evidence: truncate(maskSecrets((lines(doc)[line - 1] ?? "").trim())),
+      evidence: truncate(maskSecrets((lines2(doc)[line - 1] ?? "").trim())),
       recommendation: { messageKey: `${key}.fix`, params },
       verification: { messageKey: "mcp.verify", params: { path: doc.path, line } }
     });
@@ -7918,13 +9371,13 @@ function checkMcp(docs) {
           continue;
         }
         for (const [k, v] of Object.entries(value)) {
-          const looksSecret = SECRET_PATTERNS.some(({ re }) => new RegExp(re.source).test(v)) || SECRET_KEY.test(k) && v.length >= 8 && !ENV_REF.test(v) && !isPlaceholder(v);
+          const looksSecret = MASK_PATTERNS.some(({ re }) => new RegExp(re.source).test(v)) || SECRET_KEY.test(k) && v.length >= 8 && !ENV_REF.test(v) && !isPlaceholder(v);
           if (looksSecret) push2(f2, "MCP-002", doc, keyLine(k), "mcp002.inlineSecret", { server: s.name, field, key: k }, "high", `${s.name}:${field}:${k}`);
         }
       }
       const args = Array.isArray(s.args) ? s.args.filter((a) => typeof a === "string") : [];
       for (const a of args) {
-        if (SECRET_PATTERNS.some(({ re }) => new RegExp(re.source).test(a))) push2(f2, "MCP-002", doc, keyLine("args"), "mcp002.secretArg", { server: s.name }, "high", `${s.name}:argsecret`);
+        if (MASK_PATTERNS.some(({ re }) => new RegExp(re.source).test(a))) push2(f2, "MCP-002", doc, keyLine("args"), "mcp002.secretArg", { server: s.name }, "high", `${s.name}:argsecret`);
       }
       const cmdline = [hasCommand ? String(s.command) : "", ...args].join(" ");
       if (/\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b/.test(cmdline) || /\b(sh|bash|zsh|powershell|pwsh|cmd)\b\s+(-c|\/c|-Command)\b/.test(cmdline)) {
@@ -8031,25 +9484,25 @@ var base = (p) => p.slice(p.lastIndexOf("/") + 1);
 function instructionPlatforms(path) {
   const name = base(path);
   const out = [];
-  const add = (...ps) => {
+  const add2 = (...ps) => {
     for (const p of ps) if (!out.includes(p)) out.push(p);
   };
   if (/(^|\/)\.claude\/AGENTS\.md$/.test(path)) return ["claude"];
   if (/(^|\/)\.agents\/(AGENTS|GEMINI)\.md$/.test(path)) return ["antigravity"];
-  if (name === "AGENTS.md") add("codex", "claude", "copilot", "cursor", "grok", "antigravity");
-  if (name === "AGENTS.override.md") add("codex");
-  if (name === "Agents.md" || name === "AGENT.md" || name === "Claude.md") add("grok");
+  if (name === "AGENTS.md") add2("codex", "claude", "copilot", "cursor", "grok", "antigravity");
+  if (name === "AGENTS.override.md") add2("codex");
+  if (name === "Agents.md" || name === "AGENT.md" || name === "Claude.md") add2("grok");
   if (name === "CLAUDE.md" || name === "CLAUDE.local.md") {
-    add("claude");
-    if (!/(^|\/)\.claude\//.test(path)) add("grok");
+    add2("claude");
+    if (!/(^|\/)\.claude\//.test(path)) add2("grok");
   }
-  if (path === "CLAUDE.md" || path === "GEMINI.md") add("copilot");
-  if (/(^|\/)\.claude\/rules\/.+\.md$/.test(path)) add("claude");
-  if (/(^|\/)\.(claude|cursor|grok)\/rules\/[^/]+\.md$/.test(path)) add("grok");
-  if (/(^|\/)\.cursor\/rules\/.+\.mdc$/.test(path)) add("cursor");
-  if (name === "GEMINI.md") add("gemini", "antigravity");
-  if (/(^|\/)\.agents?\/rules\/[^/]+\.md$/.test(path)) add("antigravity");
-  if (path === ".github/copilot-instructions.md" || /^\.github\/instructions\/.+\.instructions\.md$/.test(path)) add("copilot");
+  if (path === "CLAUDE.md" || path === "GEMINI.md") add2("copilot");
+  if (/(^|\/)\.claude\/rules\/.+\.md$/.test(path)) add2("claude");
+  if (/(^|\/)\.(claude|cursor|grok)\/rules\/[^/]+\.md$/.test(path)) add2("grok");
+  if (/(^|\/)\.cursor\/rules\/.+\.mdc$/.test(path)) add2("cursor");
+  if (name === "GEMINI.md") add2("gemini", "antigravity");
+  if (/(^|\/)\.agents?\/rules\/[^/]+\.md$/.test(path)) add2("antigravity");
+  if (path === ".github/copilot-instructions.md" || /^\.github\/instructions\/.+\.instructions\.md$/.test(path)) add2("copilot");
   return out;
 }
 
@@ -8071,7 +9524,7 @@ var SIDE_EFFECT_RE = /\b(deploy\w*|publish\w*|push\w*|merge|delete\w*|drop\w*|mi
 function checkSkills(docs) {
   const skills = docs.filter((d) => isSkillPath(d.path)).sort((a, b) => a.path < b.path ? -1 : 1);
   const findings = [];
-  const add = (doc, key, params, severity2) => findings.push({
+  const add2 = (doc, key, params, severity2) => findings.push({
     id: `AGT-001-${fnv1a(`${doc.path}:${key}`)}`,
     ruleId: "AGT-001",
     severity: severity2,
@@ -8087,20 +9540,20 @@ function checkSkills(docs) {
     const fm = frontMatterFields(doc.text);
     const folder2 = doc.path.split("/").slice(-2, -1)[0] ?? "";
     if (!fm) {
-      add(doc, "agt001.noFrontMatter", {}, "medium");
+      add2(doc, "agt001.noFrontMatter", {}, "medium");
       continue;
     }
-    if (!fm.name) add(doc, "agt001.noName", {}, "medium");
+    if (!fm.name) add2(doc, "agt001.noName", {}, "medium");
     else {
-      if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(fm.name) || fm.name.length > 64) add(doc, "agt001.badName", { name: fm.name }, "low");
-      if (folder2 && fm.name !== folder2) add(doc, "agt001.nameFolder", { name: fm.name, folder: folder2 }, "low");
+      if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(fm.name) || fm.name.length > 64) add2(doc, "agt001.badName", { name: fm.name }, "low");
+      if (folder2 && fm.name !== folder2) add2(doc, "agt001.nameFolder", { name: fm.name, folder: folder2 }, "low");
     }
-    if (!fm.description) add(doc, "agt001.noDescription", {}, "medium");
-    else if (fm.description.length > 1024) add(doc, "agt001.longDescription", { length: fm.description.length }, "low");
-    if (blankFrontMatter(doc.text).body.trim() === "") add(doc, "agt001.emptyBody", {}, "low");
+    if (!fm.description) add2(doc, "agt001.noDescription", {}, "medium");
+    else if (fm.description.length > 1024) add2(doc, "agt001.longDescription", { length: fm.description.length }, "low");
+    if (blankFrontMatter(doc.text).body.trim() === "") add2(doc, "agt001.emptyBody", {}, "low");
     const manualOnly = /^(true|yes|on|1)$/i.test(fm["disable-model-invocation"] ?? "");
     const effect = SIDE_EFFECT_RE.exec((fm.name || folder2).replace(/[-_]/g, " "));
-    if (effect && !manualOnly && /(^|\/)\.claude\/skills\//.test(doc.path)) add(doc, "agt001.autoSideEffect", { name: fm.name || folder2, word: effect[0] }, "low");
+    if (effect && !manualOnly && /(^|\/)\.claude\/skills\//.test(doc.path)) add2(doc, "agt001.autoSideEffect", { name: fm.name || folder2, word: effect[0] }, "low");
   }
   return {
     ruleId: "AGT-001",
@@ -8216,14 +9669,14 @@ function nodeClaims(text3) {
 var nodeLabel = (r) => `Node ${r.major}${r.kind === "min" ? "+" : r.kind === "max" ? " or lower" : ""}`;
 function claims(doc) {
   const out = [];
-  const lines = doc.text.split(/\r\n|\r|\n/);
+  const lines2 = doc.text.split(/\r\n|\r|\n/);
   walk(parseTree(doc.text), (node2) => {
     if (node2.type !== "paragraph" && node2.type !== "listItem") return;
     if (node2.type === "listItem") return;
     if (!node2.position) return;
     for (let ln = node2.position.start.line; ln <= node2.position.end.line; ln++) {
-      const text3 = (lines[ln - 1] ?? "").replace(/`[^`]*`/g, "");
-      const base2 = { at: { path: doc.path, line: ln, column: 1 }, line: lines[ln - 1] ?? "", scope: scopeOf(text3), conditional: CONDITIONAL.test(text3) };
+      const text3 = (lines2[ln - 1] ?? "").replace(/`[^`]*`/g, "");
+      const base2 = { at: { path: doc.path, line: ln, column: 1 }, line: lines2[ln - 1] ?? "", scope: scopeOf(text3), conditional: CONDITIONAL.test(text3) };
       const managers = /* @__PURE__ */ new Set();
       for (const re of PM) {
         for (const m of text3.matchAll(re)) {
@@ -8304,11 +9757,11 @@ var NOT_THIS_PROJECT = /(^|\/)(tests?|__tests__|spec|fixtures?|__fixtures__|exam
 var PATH_EXT = /\.(md|mdx|ts|tsx|js|jsx|mjs|cjs|json|jsonc|ya?ml|toml|py|rb|go|rs|java|kt|sh|ps1|vue|svelte|astro|css|scss|html|txt|sql|lock)$/i;
 function commandsAndSpans(doc) {
   const out = [];
-  const lines = doc.text.split(/\r?\n/);
+  const lines2 = doc.text.split(/\r?\n/);
   let fence = null;
   let skipBlock = false;
   let lastProse = "";
-  lines.forEach((raw, i) => {
+  lines2.forEach((raw, i) => {
     const t2 = raw.trim();
     const f = /^(```+|~~~+)\s*([\w-]*)/.exec(t2);
     if (f) {
@@ -8341,7 +9794,7 @@ function nearestManifest(dir, manifests) {
 function checkDocConsistency(input) {
   const findings = [];
   const manifests = new Map(input.allDocs.filter((d) => /(^|\/)package\.json$/.test(d.path)).map((d) => [d.path, d.text]));
-  const parse3 = (path) => {
+  const parse4 = (path) => {
     try {
       return JSON.parse(manifests.get(path) ?? "");
     } catch {
@@ -8350,7 +9803,7 @@ function checkDocConsistency(input) {
   };
   const files = [...input.files];
   const lockKinds = (dir) => Object.keys(LOCKFILES).filter((pm) => files.some((f) => dirOf(f) === dir && LOCKFILES[pm].test(f)));
-  const add = (l, key, params, fixKey) => {
+  const add2 = (l, key, params, fixKey) => {
     const at = { path: l.doc.path, line: l.line, column: 1 };
     const id = `DOC-001-${fnv1a(`${key}:${l.doc.path}:${l.line}:${l.text}`)}`;
     if (findings.some((f) => f.id === id)) return;
@@ -8369,7 +9822,7 @@ function checkDocConsistency(input) {
   };
   const manifestFiles = files.filter((f) => /(^|\/)package\.json$/.test(f));
   const allManifestsRead = manifestFiles.every((f) => manifests.has(f));
-  const anyScript = new Set(manifestFiles.flatMap((f) => Object.keys(parse3(f)?.scripts ?? {})));
+  const anyScript = new Set(manifestFiles.flatMap((f) => Object.keys(parse4(f)?.scripts ?? {})));
   const known = [...input.files, ...input.directories];
   const throughFile = (ref) => ref.split("/").some((_, i, parts) => i > 0 && input.files.has(parts.slice(0, i).join("/")));
   const present = (ref) => throughFile(ref) || known.some((k) => k === ref || k.endsWith(`/${ref}`));
@@ -8388,17 +9841,17 @@ function checkDocConsistency(input) {
           if (args.some((a) => !a.startsWith("-")) || args.some((a) => a === "-g" || a === "--global")) continue;
           const lockDir = base2 !== null && lockKinds(base2).length > 0 ? base2 : "";
           const kinds = lockKinds(lockDir);
-          const declared = base2 !== null ? parse3(join(base2, "package.json"))?.packageManager?.split("@")[0] : void 0;
+          const declared = base2 !== null ? parse4(join(base2, "package.json"))?.packageManager?.split("@")[0] : void 0;
           if (kinds.length === 1 && kinds[0] !== used && (!declared || declared === kinds[0])) {
             const lockfile = files.find((f) => dirOf(f) === lockDir && LOCKFILES[kinds[0]].test(f));
-            add(l, "doc001.pm", { used, expected: kinds[0], lockfile }, "doc001.pm.fix");
+            add2(l, "doc001.pm", { used, expected: kinds[0], lockfile }, "doc001.pm.fix");
           }
           continue;
         }
         const script = verb === "run" ? /^([\w:.-]+)$/.exec(args[0] ?? "")?.[1] : verb === "test" && used !== "bun" ? "test" : void 0;
         const workspace = args.some((a) => /^(-w|--workspace|--filter|-F|-C|--prefix|--dir|-r|--recursive)(=|$)/.test(a));
         if (script && base2 !== null && !workspace && allManifestsRead && !anyScript.has(script)) {
-          add(l, "doc001.script", { command: l.text, script, manifest: join(base2, "package.json") }, "doc001.script.fix");
+          add2(l, "doc001.script", { command: l.text, script, manifest: join(base2, "package.json") }, "doc001.script.fix");
         }
         continue;
       }
@@ -8407,7 +9860,7 @@ function checkDocConsistency(input) {
         const compose = l.text.startsWith("docker-compose") || /^docker\s+compose/.test(l.text);
         const explicit = /\s(?:-f|--file)\s+(\S+)/.exec(` ${docker[1] ?? docker[2] ?? ""}`)?.[1];
         const has = explicit ? present(explicit.replace(/^\.\//, "")) : compose ? files.some((f) => /(^|\/)(docker-)?compose\.ya?ml$/.test(f)) : files.some((f) => /(^|\/)([\w.-]*\.)?dockerfile$|(^|\/)dockerfile[\w.-]*$/i.test(f));
-        if (!has) add(l, "doc001.docker", { command: l.text, file: explicit ?? (compose ? "compose.yaml" : "Dockerfile") }, "doc001.docker.fix");
+        if (!has) add2(l, "doc001.docker", { command: l.text, file: explicit ?? (compose ? "compose.yaml" : "Dockerfile") }, "doc001.docker.fix");
         continue;
       }
       if (l.kind !== "span" || !input.listComplete || !input.instruction.has(doc.path)) continue;
@@ -8416,7 +9869,7 @@ function checkDocConsistency(input) {
       const clean = ref.replace(/\/$/, "");
       if (!clean.includes("/") || !(PATH_EXT.test(clean) || ref.endsWith("/"))) continue;
       if (GENERATED.test(clean) || input.ignored?.(clean) || input.ignored?.(`${clean}/`) || input.ignored?.(`${clean}/x`)) continue;
-      if (!present(clean) && !present(join(dirOf(doc.path), clean))) add(l, "doc001.path", { ref: l.text }, "doc001.path.fix");
+      if (!present(clean) && !present(join(dirOf(doc.path), clean))) add2(l, "doc001.path", { ref: l.text }, "doc001.path.fix");
     }
   }
   return {
@@ -8431,224 +9884,972 @@ function checkDocConsistency(input) {
   };
 }
 
-// ../core/src/rules/duplicates.ts
-var CODE_EXT = /* @__PURE__ */ new Set(["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "py", "rb", "go", "rs", "java", "kt", "cs", "php", "swift"]);
-var DUP_WINDOW = 6;
-var MAX_FINDINGS = 50;
-var GENERATED_NAME = /\.bundle\.[cm]?js$/i;
-var GENERATED_HEADER = /\b(?:generated by|auto-?generated|do not edit|@generated|this file (?:is|was) (?:auto-?)?generated|code generated by)\b/i;
-function isGeneratedFile(path, text3) {
-  return GENERATED_NAME.test(path) || GENERATED_HEADER.test(text3.slice(0, 600));
+// ../core/src/rules/api-routes.ts
+var withSubtree = (r) => [r, { ...r, path: normalizePath(`${r.path}/**`), implied: true }];
+var METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+var NOT_THIS_PROJECT2 = /(^|\/)(tests?|__tests__|spec|fixtures?|__fixtures__|examples?|samples?|testdata|e2e|node_modules|vendor|dist|build)\//i;
+var TEST_FILE = /\.(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py)$|Tests?\.(java|kt)$/;
+var ROUTE_SOURCE = /\.(ts|js|mjs|cjs|py|go|java|kt|php|rs|cs|rb|ex)$/;
+var CATCH_ALL = /^\[\[?\.\.\.[^\]]*\]\]?$|^\{\*[^}]*\}$|^\*\*$|^:\w+[*+]$|^\{\w+:(?:\.\*|path)\}$|^\{\w+\.\.\.\}$|^<path:\w+>$/;
+var OPTIONAL = /^:\w+(?:\([^)]*\)|\{[^}]*\})?\?$|^\[\[\w+\]\]$/;
+var PARAM = /^:\w+(?:\([^)]*\)|\{[^}]*\})?$|^\{[^}]+\}$|^\[[^\]]+\]$|^<[^>]+>$|^\*$|^\$\w+$/;
+function normalizePath(path) {
+  const noHash = path.split("#")[0];
+  const q = noHash.search(/(?<!:\w*|\)|\})\?/);
+  const clean = (q < 0 ? noHash : noHash.slice(0, q)).replace(/\/{2,}/g, "/");
+  const segs = clean.split("/").filter((s) => s !== "" && s !== "{$}").map((s) => {
+    if (CATCH_ALL.test(s) || OPTIONAL.test(s)) return "**";
+    if (PARAM.test(s)) return "*";
+    return s.replace(/\[[^\]]+\]|\{[^}]+\}/g, "*");
+  });
+  return `/${segs.join("/")}`;
 }
-function isCodePath(path) {
-  return CODE_EXT.has(extensionOf(path)) && !/\.min\.(js|css)$/.test(path) && !/(^|\/)(vendor|dist|build)\//.test(path);
+var segmentGlob = (route, doc) => route.includes("*") && new RegExp(`^${route.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]+")}$`).test(doc);
+function pathMatches(doc, route) {
+  const d = doc.split("/").filter(Boolean);
+  const r = route.path.split("/").filter(Boolean);
+  const at = (k) => {
+    let i = k;
+    for (let j = 0; j < r.length; j++, i++) {
+      if (r[j] === "**") return true;
+      if (i >= d.length) return false;
+      if (r[j] !== "*" && d[i] !== "*" && d[i] !== "**" && r[j] !== d[i] && !segmentGlob(r[j], d[i])) return false;
+    }
+    return i === d.length;
+  };
+  if (route.kind !== "code") return at(0);
+  for (let k = 0; k <= d.length; k++) if (at(k)) return true;
+  return false;
 }
-var LANG = {
-  cs: "cs",
-  java: "jvm",
-  kt: "jvm",
-  js: "js",
-  mjs: "js",
-  cjs: "js",
-  jsx: "js",
-  ts: "js",
-  mts: "js",
-  cts: "js",
-  tsx: "js",
-  vue: "js",
-  svelte: "js",
-  py: "py",
-  go: "go",
-  rs: "rs",
-  php: "php",
-  rb: "rb",
-  swift: "swift"
+var lineOf2 = (text3, index2) => text3.slice(0, index2).split("\n").length;
+var exportedMethods = (text3) => {
+  const found = METHODS.filter(
+    (m) => new RegExp(`export\\s+(?:async\\s+)?(?:function|const|let)\\s+${m}\\b`).test(text3) || new RegExp(`export\\s*\\{[^}]*\\b${m}\\b[^}]*\\}`).test(text3) || // export const { GET, POST } = handlers;
+    new RegExp(`export\\s+(?:const|let)\\s*\\{[^}]*\\b${m}\\b[^}]*\\}\\s*=`).test(text3)
+  );
+  return found.length ? found : /export\s+(?:async\s+)?(?:function|const)\s+(ALL|fallback)\b|export\s+default\b/.test(text3) ? ["ANY"] : [];
 };
-var IMPORT_LINE = {
-  cs: /^(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>, ]+)?\s*;$|^namespace\s+[\w.]+\s*;?$|^extern\s+alias\s+\w+\s*;$/,
-  jvm: /^(?:import|package)\s+(?:static\s+)?[\w.*`]+(?:\s+as\s+\w+)?\s*;?$/,
-  js: /^import\s+(?:type\s+)?(?:[\w*{}\s,$]+\s+from\s+)?['"][^'"]+['"]\s*(?:(?:with|assert)\s*\{[^}]*\})?\s*;?$|^export\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s+['"][^'"]+['"]\s*;?$|^(?:const|let|var)\s+[\w${}\s,:]+=\s*require\(\s*['"][^'"]+['"]\s*\)\s*;?$/,
-  py: /^(?:from\s+[\w.]+\s+)?import\s+[\w.*, ]+(?:\s+as\s+\w+)?$|^from\s+[\w.]+\s+import\s+\($/,
-  go: /^package\s+\w+$|^import\s+(?:[\w.]+\s+)?"[^"]+"$/,
-  rs: /^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]+;$|^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;$|^extern\s+crate\s+\w+(?:\s+as\s+\w+)?\s*;$/,
-  php: /^(?:namespace|use)\s+[\w\\]+(?:\s+as\s+\w+)?\s*;$|^(?:require|include)(?:_once)?\b.*;$/,
-  rb: /^require(?:_relative)?\s*\(?\s*['"][^'"]+['"]\s*\)?$/,
-  swift: /^(?:@testable\s+)?import\s+(?:\w+\s+)?[\w.]+$/
-};
-var IMPORT_BLOCK = {
-  js: [/^(?:import|export)\s+(?:type\s+)?\{[^}]*$/, /\}/],
-  py: [/^from\s+[\w.]+\s+import\s+\($/, /\)\s*$/],
-  go: [/^import\s+\($/, /^\)$/],
-  rs: [/^(?:pub(?:\([^)]*\))?\s+)?use\s+[^;]*\{[^}]*$/, /\}\s*;\s*$/]
-};
-var ENUM_DECL = /^(?:(?:public|private|protected|internal|export|declare|const|pub(?:\([^)]*\))?|sealed|abstract|static|final|open|indirect|fileprivate)\s+)*enum\s+(?:class\s+)?[A-Za-z_]\w*/;
-var PY_ENUM = /^class\s+\w+\s*\([^)]*\b(?:Enum|IntEnum|StrEnum|Flag|IntFlag)\b[^)]*\)\s*:/;
-function meaningful(text3, path) {
-  const lang = LANG[extensionOf(path)];
+function below(path, dir, roots) {
+  const parts = path.split("/");
+  let first = null;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (parts[i] !== dir) continue;
+    const before = parts.slice(0, i);
+    const base2 = before[before.length - 1] === "src" ? before.slice(0, -1) : before;
+    const rest = parts.slice(i + 1).join("/");
+    if (roots.has(base2.join("/"))) return rest;
+    first ??= rest;
+  }
+  return first;
+}
+var segsOf = (s) => s.split("/").filter((x) => x && !/^\(.*\)$/.test(x) && !x.startsWith("@")).join("/");
+var stripIndex = (s) => s.replace(/(^|\/)index$/, "");
+function fileRoutes(doc, p) {
   const out = [];
-  let inBlock = false;
-  let importEnd = null;
-  let enumDepth = -1;
-  let pyEnumIndent = -1;
-  text3.split(/\r\n|\r|\n/).forEach((raw, i) => {
-    let t2 = raw.trim();
-    if (inBlock) {
-      if (t2.includes("*/")) inBlock = false;
-      return;
-    }
-    if (t2.startsWith("/*")) {
-      if (!t2.includes("*/")) inBlock = true;
-      return;
-    }
-    if (pyEnumIndent >= 0) {
-      if (!t2 || raw.search(/\S/) > pyEnumIndent) return;
-      pyEnumIndent = -1;
-    }
-    if (importEnd) {
-      if (importEnd.test(t2)) importEnd = null;
-      return;
-    }
-    if (enumDepth >= 0) {
-      const opened = enumDepth > 0 || t2.includes("{");
-      enumDepth += (t2.match(/\{/g) ?? []).length - (t2.match(/\}/g) ?? []).length;
-      if (opened && enumDepth <= 0) enumDepth = -1;
-      return;
-    }
-    if (!t2 || t2.startsWith("//") || t2.startsWith("#") || t2.startsWith("*")) return;
-    if (lang) {
-      if (IMPORT_LINE[lang].test(t2)) return;
-      const block = IMPORT_BLOCK[lang];
-      if (block && block[0].test(t2)) {
-        importEnd = block[1];
-        return;
+  const add2 = (path, methods) => {
+    for (const method of methods) out.push({ method, path: normalizePath(path), file: doc.path, line: 1, kind: "file" });
+    return methods.length ? out : null;
+  };
+  const name = doc.path.slice(doc.path.lastIndexOf("/") + 1);
+  let m;
+  let rest;
+  if (/^route\.(ts|js|tsx|jsx|mjs)$/.test(name) && (rest = below(doc.path, "app", p.roots)) !== null)
+    return add2(`/${segsOf(rest.replace(/(^|\/)route\.\w+$/, ""))}`, exportedMethods(doc.text));
+  if (/^\+server\.(ts|js)$/.test(name) && (rest = below(doc.path, "routes", p.roots)) !== null)
+    return add2(`/${segsOf(rest.replace(/(^|\/)\+server\.\w+$/, ""))}`, exportedMethods(doc.text));
+  if (/\.(ts|js|mjs|tsx|jsx)$/.test(name)) {
+    if ((rest = below(doc.path, "server", p.roots)) !== null && (m = /^(api|routes)\/(.+?)(?:\.(get|post|put|patch|delete))?\.(?:ts|js|mjs)$/.exec(rest)))
+      return add2(`${m[1] === "api" ? "/api" : ""}/${stripIndex(m[2])}`, [m[3] ? m[3].toUpperCase() : "ANY"]);
+    rest = below(doc.path, "pages", p.roots);
+    if (rest !== null && p.astro && (m = /^(.+)\.(?:ts|js)$/.exec(rest))) return add2(`/${stripIndex(m[1])}`, exportedMethods(doc.text));
+    if (rest !== null && !p.astro && (m = /^(api\/.+)\.(?:ts|js|tsx|jsx)$/.exec(rest))) return add2(`/${stripIndex(m[1])}`, ["ANY"]);
+  }
+  return out;
+}
+var NEXT_SPECIAL = /^(page|route|layout|loading|error|global-error|not-found|template|default|head|middleware)\.\w+$/;
+function pageRoute(path, p, unknown) {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const page = (url, method = "GET") => ({ method, path: normalizePath(url), file: path, line: 1, kind: "page" });
+  let rest;
+  let m;
+  if (/^page\.(tsx|jsx|ts|js|mdx|md)$/.test(name) && (rest = below(path, "app", p.roots)) !== null) return page(`/${segsOf(rest.replace(/(^|\/)page\.\w+$/, ""))}`);
+  if ((m = /^\+page(\.server)?\.(svelte|ts|js)$/.exec(name)) && (rest = below(path, "routes", p.roots)) !== null)
+    return page(`/${segsOf(rest.replace(/(^|\/)\+page[^/]*$/, ""))}`, m[1] ? "ANY" : "GET");
+  if ((rest = below(path, "pages", p.roots)) !== null) {
+    if (p.astro && (m = /^(.+)\.(astro|md|mdx|html)$/.exec(rest))) return page(`/${stripIndex(m[1])}`);
+    if (p.nuxt && (m = /^(.+)\.vue$/.exec(rest))) return page(`/${stripIndex(m[1])}`);
+    if (!p.astro && !p.nuxt && !rest.startsWith("api/") && (m = /^(.+)\.(tsx|jsx|js|mdx)$/.exec(rest)) && !/(^|\/)_(app|document|error)$/.test(m[1])) return page(`/${stripIndex(m[1])}`);
+  }
+  if (/\.(tsx|jsx|ts|js)$/.test(name) && !NEXT_SPECIAL.test(name) && !name.startsWith("+") && /(^|\/)app\/routes\//.test(path)) unknown.push(path);
+  return null;
+}
+var JS_SERVER = /from\s+['"](express|fastify|hono|koa|@koa\/router|koa-router|@hono\/[\w-]+|restify|polka|h3|elysia)['"]|require\(\s*['"](express|fastify|koa|@koa\/router|koa-router|restify|polka)['"]\s*\)|\bexpress\.Router\(|new\s+(Hono|Elysia|Router)\(/;
+var NOT_ROUTER = /^(axios|http|https|fetch|request|ky|got|res|req|ctx|map|params|headers|query|searchParams|cookies|redis|cache|store|db|session|client|supertest|agent|env|config|settings|this)$/i;
+var ROUTER = /^(app|api|server|fastify|routes?|\w*[Rr]outer|\w*App|v\d+)$/;
+var ROUTERISH = /(?<![\w$.])(?:app|router|routes|server|fastify|api)\.(?:get|post|put|patch|delete|all)\(\s*['"`]\//;
+var CODE = [
+  {
+    // Express, Fastify, Hono, Koa: receiver.get('/path', ...) in a file that uses one of them.
+    ext: /\.(ts|js|mjs|cjs)$/,
+    scan(doc, out, unknown, ctx) {
+      const server = JS_SERVER.test(doc.text);
+      if (!server && !(ctx.jsServer && ROUTERISH.test(doc.text))) return;
+      const at = (i) => `${doc.path}:${lineOf2(doc.text, i)}`;
+      for (const m of doc.text.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\.(get|post|put|patch|delete|all)(?:<[^>()]*>)?\(\s*(?:(['"`])([^'"`]*)\3|(\[|\/(?![/*])|[A-Za-z_$`]))/g)) {
+        const receiver = m[1];
+        if (NOT_ROUTER.test(receiver) || !server && !ROUTER.test(receiver)) continue;
+        if (m[4] === void 0) {
+          if (m[5] === "[" || m[5] === "/" || m[5] === "`" || ROUTER.test(receiver)) unknown.push(at(m.index));
+          continue;
+        }
+        if (m[3] === "`" && m[4].includes("${")) {
+          unknown.push(at(m.index));
+          continue;
+        }
+        const path = m[4] === "*" || m[4] === "(.*)" ? "/**" : m[4].startsWith("/") ? m[4] : null;
+        if (path === null) continue;
+        const method = m[2] === "all" ? "ANY" : m[2].toUpperCase();
+        out.push({ method, path: normalizePath(path), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
       }
-      if (lang === "py" && PY_ENUM.test(t2)) {
-        pyEnumIndent = raw.search(/\S/);
-        return;
+      for (const m of doc.text.matchAll(/\.route\(\s*\{[^}]*?method\s*:\s*['"](\w+)['"][^}]*?url\s*:\s*['"](\/[^'"]*)['"]/g)) {
+        const method = METHODS.includes(m[1].toUpperCase()) ? m[1].toUpperCase() : "ANY";
+        out.push({ method, path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
       }
-      if (lang !== "py" && lang !== "rb" && lang !== "go" && ENUM_DECL.test(t2)) {
-        const depth = (t2.match(/\{/g) ?? []).length - (t2.match(/\}/g) ?? []).length;
-        enumDepth = t2.includes("{") && depth <= 0 ? -1 : depth;
-        return;
+      for (const m of doc.text.matchAll(/\.route\(\s*(['"])(\/[^'"]*)\1\s*\)/g))
+        out.push({ method: "ANY", path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
+      for (const m of doc.text.matchAll(/\.use\(\s*(['"])(\/[^'"]*)\1\s*,\s*([A-Za-z_$][\w$.]*|\(|async\b|function\b)/g)) {
+        const arg = m[3];
+        const handler = !/^[A-Za-z_$]/.test(arg) || arg === "async" || arg === "function" || /^(express\.static|serveStatic|sirv|static|createProxyMiddleware|proxy)$/.test(arg) || new RegExp(`(?:function\\s+${arg.replace(/[$.]/g, "\\$&")}\\b|(?:const|let|var)\\s+${arg.replace(/[$.]/g, "\\$&")}\\s*=\\s*(?:async\\s*)?(?:\\(|function\\b|\\w+\\s*=>))`).test(doc.text);
+        if (handler) out.push(...withSubtree({ method: "ANY", path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" }));
       }
     }
-    t2 = t2.replace(/\s+/g, " ");
-    if (t2.replace(/[\s{}()[\];,]/g, "").length <= 2) return;
-    out.push({ norm: t2, line: i + 1 });
+  },
+  {
+    // NestJS: @Controller('prefix') with @Get('path') in the same file.
+    ext: /\.ts$/,
+    scan(doc, out, unknown) {
+      if (!/@nestjs\/common/.test(doc.text)) return;
+      const ctrl = /@Controller\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)/.exec(doc.text);
+      const prefix = ctrl?.[1] ?? "";
+      for (const m of doc.text.matchAll(/@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"`]([^'"`]*)['"`]\s*\)|\))/g)) {
+        const method = m[1] === "All" ? "ANY" : m[1].toUpperCase();
+        out.push({ method, path: normalizePath(`/${prefix}/${m[2] ?? ""}`), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
+      }
+      for (const m of doc.text.matchAll(/@(?:Get|Post|Put|Patch|Delete|All)\(\s*(?!['"`)])/g)) unknown.push(`${doc.path}:${lineOf2(doc.text, m.index)}`);
+    }
+  },
+  {
+    // FastAPI and Flask decorators; Django urls.py.
+    ext: /\.py$/,
+    scan(doc, out, unknown, ctx) {
+      const at = (i) => `${doc.path}:${lineOf2(doc.text, i)}`;
+      for (const m of doc.text.matchAll(/^[ \t]*@[\w.]*?\.(?:get|post|put|patch|delete|route|api_route)\(\s*(?!['"](?:\/[^'"]*)?['"])(?!\))/gm)) unknown.push(at(m.index));
+      for (const m of doc.text.matchAll(/^[ \t]*@[\w.]*?\.(get|post|put|patch|delete|route|api_route)\(\s*['"]((?:\/[^'"]*)?)['"]/gm)) {
+        let methods = [];
+        if (m[1] === "route" || m[1] === "api_route") {
+          const after = doc.text.slice(m.index + m[0].length);
+          const args = after.slice(0, Math.max(0, after.search(/\n[ \t]*(?:async[ \t]+def|def|class|@)\b/)) || after.length);
+          const list2 = /methods\s*=\s*[[({]([^\])}]*)[\])}]/.exec(args);
+          methods = list2 ? [...list2[1].matchAll(/['"](\w+)['"]/g)].map((x) => x[1].toUpperCase()).filter((x) => METHODS.includes(x)) : m[1] === "route" ? ["GET"] : ["ANY"];
+          if (/methods\s*=/.test(args) && (!list2 || !methods.length)) {
+            unknown.push(at(m.index));
+            continue;
+          }
+        } else methods = [m[1].toUpperCase()];
+        for (const method of methods) out.push({ method, path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
+      }
+      if (/\bFastAPI\(/.test(doc.text))
+        for (const p of ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"]) out.push({ method: "GET", path: p, file: doc.path, line: 1, kind: "code", implied: true });
+      for (const m of doc.text.matchAll(/\.mount\(\s*['"](\/[^'"]*)['"]/g))
+        out.push(...withSubtree({ method: "ANY", path: normalizePath(m[1]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" }));
+      for (const m of doc.text.matchAll(/\.(add_url_rule|add_api_route|add_resource|add_route)\(|\b\w*router\.register\(|(?<![\w.])(?:Route|Mount|WebSocketRoute)\(\s*['"]/g)) unknown.push(at(m.index));
+      if (/(^|\/)urls\.py$/.test(doc.path)) {
+        for (const m of doc.text.matchAll(/(?<![\w.])(re_path|path)\(\s*r?(['"])([^'"]*)\2\s*,\s*([^\n]*)/g)) {
+          if (m[1] === "re_path") {
+            unknown.push(at(m.index));
+            continue;
+          }
+          const target = m[4];
+          const inc = /^include\(\s*(['"])([\w.]+)\1/.exec(target);
+          const local = inc && ctx.files.some((f) => f.endsWith(`${inc[2].replace(/\./g, "/")}.py`) || f.endsWith(`${inc[2].replace(/\./g, "/")}/__init__.py`));
+          const subtree = !local && /^(include\(|[\w.]+\.urls\b)/.test(target);
+          if (local) continue;
+          const r = { method: "ANY", path: normalizePath(`/${m[3]}`), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" };
+          out.push(...subtree ? withSubtree(r) : [r]);
+        }
+      }
+    }
+  },
+  {
+    // Spring: class-level @RequestMapping prefix with @GetMapping("/x") etc. in the same file.
+    ext: /\.(java|kt)$/,
+    scan(doc, out, unknown) {
+      const at = (i) => `${doc.path}:${lineOf2(doc.text, i)}`;
+      if (/^import\s+(?:javax|jakarta)\.ws\.rs\b|^import\s+io\.(?:micronaut|ktor)\b/m.test(doc.text)) unknown.push(doc.path);
+      const classAt = doc.text.search(/\b(class|interface)\s+\w+/);
+      const head = classAt < 0 ? "" : doc.text.slice(0, classAt);
+      const prefix = /@RequestMapping\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*"([^"]*)"/.exec(head)?.[1] ?? "";
+      const body = classAt < 0 ? doc.text : doc.text.slice(classAt);
+      const offset = classAt < 0 ? 0 : classAt;
+      for (const m of body.matchAll(/@(Get|Post|Put|Patch|Delete|Request)Mapping(?:\(([^)]*)\))?/g)) {
+        let method = m[1] === "Request" ? "ANY" : m[1].toUpperCase();
+        const args = m[2] ?? "";
+        if (m[1] === "Request") {
+          const rm = /RequestMethod\.(GET|POST|PUT|PATCH|DELETE)/.exec(args);
+          if (rm) method = rm[1];
+        }
+        const pathArg = /^\s*(\{[^}]*\}|"[^"]*")/.exec(args)?.[1] ?? /\b(?:value|path)\s*=\s*(\{[^}]*\}|"[^"]*")/.exec(args)?.[1];
+        const paths = pathArg ? [...pathArg.matchAll(/"([^"]*)"/g)].map((x) => x[1]) : [""];
+        if (!pathArg && (/\b(?:value|path)\s*=/.test(args) || /^\s*[A-Za-z_][\w.]*\s*(?:[,+]|$)/.test(args))) {
+          unknown.push(at(offset + m.index));
+          continue;
+        }
+        for (const p of paths) out.push({ method, path: normalizePath(`/${prefix}/${p}`), file: doc.path, line: lineOf2(doc.text, offset + m.index), kind: "code" });
+      }
+    }
+  },
+  {
+    // Go: net/http patterns ("GET /x/{id}"), gin/echo (.GET), chi (.Get).
+    ext: /\.go$/,
+    scan(doc, out, unknown) {
+      const at = (i) => `${doc.path}:${lineOf2(doc.text, i)}`;
+      for (const m of doc.text.matchAll(/\.(HandleFunc|Handle)\(\s*(?:"(?:(GET|POST|PUT|PATCH|DELETE)\s+)?(\/[^"]*)"|([^"\s)]))/g)) {
+        if (m[3] === void 0) {
+          unknown.push(at(m.index));
+          continue;
+        }
+        const r = { method: m[2] ?? "ANY", path: normalizePath(m[3]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" };
+        out.push(...m[3].endsWith("/") && !m[3].endsWith("{$}") ? withSubtree(r) : [r]);
+      }
+      for (const m of doc.text.matchAll(/\.(GET|POST|PUT|PATCH|DELETE|Any|Get|Post|Put|Patch|Delete)\(\s*(?:"(\/[^"]*)"|([A-Za-z_]))/g)) {
+        if (m[2] === void 0) {
+          if (/^[A-Z]+$/.test(m[1])) unknown.push(at(m.index));
+          continue;
+        }
+        const method = /^any$/i.test(m[1]) ? "ANY" : m[1].toUpperCase();
+        out.push({ method, path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
+      }
+      for (const m of doc.text.matchAll(/\.(Mount|Static|StaticFS|StaticFile)\(\s*"(\/[^"]*)"/g))
+        out.push(...(m[1] === "StaticFile" ? (x) => [x] : withSubtree)({ method: "ANY", path: normalizePath(m[2]), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" }));
+    }
+  },
+  {
+    // Laravel routes files: Route::get('/x', ...). Other PHP routers are not read.
+    ext: /\.php$/,
+    scan(doc, out, unknown) {
+      const at = (i) => `${doc.path}:${lineOf2(doc.text, i)}`;
+      if (/#\[Route\(|@Route\(|\$(?:app|router)->(?:get|post|put|patch|delete|map|group)\(/.test(doc.text)) unknown.push(doc.path);
+      if (!/(^|\/)routes\/[\w-]+\.php$/.test(doc.path)) return;
+      const api = /(^|\/)routes\/api\.php$/.test(doc.path);
+      for (const m of doc.text.matchAll(/Route::(get|post|put|patch|delete|any|match|view|redirect|permanentRedirect|resource|apiResource|resources|apiResources|prefix|group|controller|fallback)\(\s*(?:\[[^\]]*\]\s*,\s*)?(?:(['"])([^'"]*)\2)?/g)) {
+        if (!["get", "post", "put", "patch", "delete", "any", "view", "redirect", "permanentRedirect"].includes(m[1]) || m[3] === void 0) {
+          unknown.push(at(m.index));
+          continue;
+        }
+        const method = m[1] === "view" ? "GET" : ["any", "redirect", "permanentRedirect"].includes(m[1]) ? "ANY" : m[1].toUpperCase();
+        out.push({ method, path: normalizePath(`${api ? "/api" : ""}/${m[3]}`), file: doc.path, line: lineOf2(doc.text, m.index), kind: "code" });
+      }
+    }
+  },
+  {
+    // Backends this rule does not read: their routes would all be missing, so nothing is judged.
+    ext: /\.(rs|cs|rb|ex)$/,
+    scan(doc, _out, unknown) {
+      const unread = /\.rs$/.test(doc.path) ? /#\[(?:get|post|put|patch|delete|route)\(|\.route\(\s*"\//.test(doc.text) : /\.cs$/.test(doc.path) ? /\[Http(?:Get|Post|Put|Patch|Delete)\b|\[Route\(|\.Map(?:Get|Post|Put|Patch|Delete|Methods|Group|Controllers|ControllerRoute)\(/.test(doc.text) : /\.rb$/.test(doc.path) ? /^\s*(?:get|post|put|patch|delete)\s+['"]\/|\b(?:Sinatra|Roda|Hanami|Grape)\b/m.test(doc.text) : /(^|\/)router\.ex$/.test(doc.path) || /\buse\s+\w+\.Router\b|\bPlug\.Router\b/.test(doc.text);
+      if (unread) unknown.push(doc.path);
+    }
+  }
+];
+var HAND_ROUTING = /\b(?:pathname|path|route|url|URL\.Path)\s*(?:===?|!==?)\s*['"`]\/|\.(?:pathname|url)\.(?:startsWith|match)\(\s*['"`/]|switch\s*\([^)]*\b(?:pathname|path|URL\.Path)\s*\)/;
+var UNREAD = /(^|\/)config\/routes(\.rb|\.ya?ml|\/[^/]+\.ya?ml)$|(^|\/)openapi\.(ya?ml|json)$/;
+function scanRoutes(docs, files) {
+  const routes = [];
+  const unknown = [];
+  const list2 = [...files];
+  const dirOf6 = (f) => f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
+  const project = {
+    roots: new Set(list2.filter((f) => /(^|\/)(package\.json|(next|nuxt|svelte|astro)\.config\.\w+)$/.test(f)).map(dirOf6)),
+    astro: list2.some((f) => /(^|\/)astro\.config\.(mjs|js|ts|mts)$/.test(f)),
+    nuxt: list2.some((f) => /(^|\/)nuxt\.config\.(mjs|js|ts|mts)$/.test(f))
+  };
+  const ctx = { jsServer: docs.some((d) => /\.(ts|js|mjs|cjs)$/.test(d.path) && JS_SERVER.test(d.text)), files: list2 };
+  const owner = (p) => p.replace(/(^|\/)(?:src\/)?(?:app|pages|routes|server)\/.*$/, "$1");
+  for (const f of list2) {
+    if (TEST_FILE.test(f) || NOT_THIS_PROJECT2.test(owner(f))) continue;
+    if (UNREAD.test(f)) unknown.push(f);
+    const page = pageRoute(f, project, unknown);
+    if (page) routes.push(page);
+  }
+  for (const doc of docs) {
+    if (TEST_FILE.test(doc.path)) continue;
+    if (!NOT_THIS_PROJECT2.test(owner(doc.path))) {
+      const r = fileRoutes(doc, project);
+      if (r === null) unknown.push(doc.path);
+      else routes.push(...r);
+    }
+    if (NOT_THIS_PROJECT2.test(doc.path)) continue;
+    for (const rule of CODE) if (rule.ext.test(doc.path)) rule.scan(doc, routes, unknown, ctx);
+    if (/\.(ts|js|mjs|cjs|go)$/.test(doc.path) && HAND_ROUTING.test(doc.text)) unknown.push(doc.path);
+    if (/(^|\/)(next|nuxt)\.config\.\w+$/.test(doc.path) && /\b(rewrites|redirects|basePath|baseURL)\b/.test(doc.text)) unknown.push(doc.path);
+    if (/(^|\/)(pom\.xml|build\.gradle(\.kts)?)$/.test(doc.path)) {
+      if (/spring-boot-starter-actuator/.test(doc.text)) routes.push({ method: "ANY", path: "/actuator/**", file: doc.path, line: 1, kind: "code", implied: true });
+      if (/spring-boot-starter-data-rest|spring-data-rest/.test(doc.text)) unknown.push(doc.path);
+    }
+  }
+  return { routes, unknown };
+}
+var CLAIM_METHOD = /(?<![\w-])(GET|POST|PUT|PATCH|DELETE)\s+(\/[\w\-./:{}[\]<>*$]*)/g;
+var CLAIM_CURL = /\bcurl\b([^\n]*?)\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::(\d+))?(\/[^\s'"`?#)]*)/g;
+var PLACEHOLDER = /\.\.\.|\/path\/to\b|<path>|<route>|<endpoint>|\{path\}|\/your-|\/xxx|\/foo\b|\/bar\b/i;
+var EXAMPLE_LEAD2 = /\b(e\.g\.|example|for instance)\b|예:|예시|例:|例えば|示例|例如/i;
+var CONDITIONAL3 = /\b(if|or|either|alternatively)\b|또는|라면|경우|または|場合|或者|如果/i;
+var DEV_PORTS = /* @__PURE__ */ new Set(["80", "443", "3000", "3001", "4000", "4173", "4321", "5000", "5173", "8000", "8080", "8787"]);
+function apiClaims(doc) {
+  const out = [];
+  const lines2 = doc.text.split(/\r?\n/);
+  let fence = null;
+  let skip = false;
+  let prose = "";
+  const read = (text3, line, context) => {
+    if (EXAMPLE_LEAD2.test(context) || CONDITIONAL3.test(context)) return;
+    for (const m of text3.matchAll(CLAIM_METHOD)) {
+      const raw = m[2].replace(/[.:,;)]+$/, "");
+      if (raw.length < 2 || PLACEHOLDER.test(raw)) continue;
+      out.push({ doc, line, method: m[1], raw, path: normalizePath(raw), text: text3 });
+    }
+    for (const m of text3.matchAll(CLAIM_CURL)) {
+      const raw = m[3].replace(/[.,;)]+$/, "");
+      if (raw.length < 2 || PLACEHOLDER.test(raw)) continue;
+      const x = /(?:-X|--request)\s*['"]?(GET|POST|PUT|PATCH|DELETE)/i.exec(m[1]) ?? /(?:-X|--request)\s*['"]?(GET|POST|PUT|PATCH|DELETE)/i.exec(text3);
+      const method = x ? x[1].toUpperCase() : /\s(-d|--data[\w-]*|-F|--form|--json)\b/.test(text3) ? "POST" : "GET";
+      out.push({ doc, line, method, raw, path: normalizePath(raw), text: text3, ...m[2] ? { port: m[2] } : {} });
+    }
+  };
+  lines2.forEach((rawLine, i) => {
+    const t2 = rawLine.trim();
+    const f = /^(```+|~~~+)\s*([\w-]*)/.exec(t2);
+    if (f) {
+      if (fence === null) {
+        fence = f[1];
+        const lang = f[2].toLowerCase();
+        skip = !["", "sh", "bash", "shell", "console", "zsh", "powershell", "ps1", "cmd", "http", "rest", "text", "txt"].includes(lang) || EXAMPLE_LEAD2.test(prose) || CONDITIONAL3.test(prose);
+      } else if (t2.startsWith(fence)) fence = null;
+      return;
+    }
+    if (fence !== null) {
+      if (!skip && t2) read(t2, i + 1, "");
+      return;
+    }
+    if (t2) prose = t2;
+    for (const m of rawLine.matchAll(/`([^`\n]+)`/g)) read(m[1], i + 1, t2);
   });
   return out;
 }
-function checkDuplicateCode(docs) {
-  const generated = docs.filter((d) => isCodePath(d.path) && isGeneratedFile(d.path, d.text)).sort((a, b) => a.path < b.path ? -1 : 1);
-  const files = docs.filter((d) => isCodePath(d.path) && !isGeneratedFile(d.path, d.text) && !d.text.split("\n").some((l) => l.length > 500)).sort((a, b) => a.path < b.path ? -1 : 1).map((d) => ({ path: d.path, text: d.text, lines: meaningful(d.text, d.path) }));
-  const codeLines = files.reduce((n, f) => n + f.lines.length, 0);
-  const keyAt = (f, i) => i + DUP_WINDOW <= f.lines.length ? f.lines.slice(i, i + DUP_WINDOW).map((l) => l.norm).join("\n") : null;
-  const windows = /* @__PURE__ */ new Map();
-  files.forEach((f, fi) => {
-    for (let i = 0; i + DUP_WINDOW <= f.lines.length; i++) {
-      const k = keyAt(f, i);
-      const list2 = windows.get(k) ?? [];
-      if (!list2.some((o) => o.f === fi && Math.abs(o.i - i) < DUP_WINDOW)) list2.push({ f: fi, i });
-      windows.set(k, list2);
-    }
-  });
-  const covered = /* @__PURE__ */ new Set();
-  const dupLines = /* @__PURE__ */ new Set();
-  const groups = [];
-  const starts = [...windows.entries()].filter(([, occ]) => occ.length > 1).sort(([, a], [, b]) => a[0].f - b[0].f || a[0].i - b[0].i);
-  for (const [, occ] of starts) {
-    if (covered.has(`${occ[0].f}:${occ[0].i}`)) continue;
-    let len = DUP_WINDOW;
-    for (; ; ) {
-      const next = occ.map((o) => keyAt(files[o.f], o.i + len - DUP_WINDOW + 1));
-      if (next.some((k) => k === null) || new Set(next).size !== 1) break;
-      if (occ.some((o, x) => occ.some((p, y) => x !== y && o.f === p.f && o.i < p.i && o.i + len + 1 > p.i))) break;
-      len++;
-    }
-    for (const o of occ) for (let k = 0; k <= len - DUP_WINDOW; k++) covered.add(`${o.f}:${o.i + k}`);
-    for (const o of occ) for (let k = 0; k < len; k++) dupLines.add(`${o.f}:${o.i + k}`);
-    groups.push(occ.map((o) => ({ f: o.f, from: o.i, to: o.i + len - 1 })));
-  }
-  const overlaps = (a, b) => a.f === b.f && a.from <= b.to && b.from <= a.to;
-  const clusters = [];
-  for (const g of groups) {
-    const hits = clusters.filter((c) => c.blocks.some((b) => g.some((x) => overlaps(b, x))));
-    const target = hits[0] ?? { blocks: [], merged: false };
-    if (!hits.length) clusters.push(target);
-    for (const other of hits.slice(1)) {
-      target.blocks.push(...other.blocks);
-      clusters.splice(clusters.indexOf(other), 1);
-    }
-    if (hits.length) target.merged = true;
-    target.blocks.push(...g);
-    const merged = [];
-    for (const b of [...target.blocks].sort((x, y) => x.f - y.f || x.from - y.from)) {
-      const last = merged[merged.length - 1];
-      if (last && last.f === b.f && b.from <= last.to) last.to = Math.max(last.to, b.to);
-      else merged.push({ ...b });
-    }
-    target.blocks = merged;
-  }
+function checkApiPaths(input) {
+  const code2 = input.allDocs.filter((d) => !/\.mdx?$/i.test(d.path));
+  const ownPort = (port) => DEV_PORTS.has(port) || code2.some((d) => new RegExp(`(?:listen|port|PORT|--port|-p)[^\\n]{0,40}\\b${port}\\b`).test(d.text));
+  const claims2 = input.docs.filter((d) => !NOT_THIS_PROJECT2.test(d.path)).flatMap(apiClaims).filter((c) => c.port === void 0 || ownPort(c.port));
+  const scan = scanRoutes(input.allDocs, input.files);
+  const base2 = { ruleId: "DOC-002", scopeKey: "doc002.scope" };
+  const skipped = (reason, eligible) => ({ ...base2, unverified: [], status: "skipped", eligible, inspected: 0, findings: [], reason });
+  if (!claims2.length) return skipped("doc002.reason.noClaims", 0);
+  const read = new Set(input.allDocs.map((d) => d.path));
+  const unread = [...input.readable ?? input.files].some((f) => ROUTE_SOURCE.test(f) && !read.has(f) && !TEST_FILE.test(f) && !NOT_THIS_PROJECT2.test(f));
+  if (!input.listComplete || unread) return skipped("doc002.reason.listIncomplete", claims2.length);
+  if (!scan.routes.some((r) => r.kind !== "page")) return skipped("doc002.reason.noRoutes", claims2.length);
+  if (scan.unknown.length) return skipped("doc002.reason.dynamic", claims2.length);
+  const allFile = scan.routes.every((r) => r.kind !== "code");
   const findings = [];
-  for (const c of clusters) {
-    if (findings.length >= MAX_FINDINGS) break;
-    const locs = c.blocks.map((b) => {
-      const f = files[b.f];
-      return { path: f.path, line: f.lines[b.from].line, column: 1, end: f.lines[b.to].line };
-    });
-    const first = c.blocks[0];
-    const len = first.to - first.from + 1;
-    const head = locs[0];
-    const uneven = c.merged && c.blocks.some((b) => b.to - b.from !== first.to - first.from);
+  const seen = /* @__PURE__ */ new Set();
+  for (const c of claims2) {
+    const key = `${c.doc.path}:${c.method}:${c.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const byPath2 = scan.routes.filter((r) => pathMatches(c.path, r));
+    if (byPath2.some((r) => r.method === "ANY" || r.method === c.method)) continue;
+    const messageKey = byPath2.length ? "doc002.method" : "doc002.missing";
+    const methods = [...new Set(byPath2.map((r) => r.method))].join(", ");
+    const params = { method: c.method, path: c.raw, ...methods ? { methods } : {} };
     findings.push({
-      id: `DUP-001-${fnv1a(locs.map((l) => `${l.path}:${l.line}`).join("|") + `:${len}`)}`,
-      ruleId: "DUP-001",
+      id: `DOC-002-${fnv1a(`${messageKey}:${c.doc.path}:${c.line}:${c.method}:${c.raw}`)}`,
+      ruleId: "DOC-002",
       severity: "low",
-      confidence: "high",
-      messageKey: uneven ? "dup001.blockOverlap" : "dup001.block",
-      params: { lines: len, copies: locs.length, range: `${head.line}-${head.end}` },
-      location: { path: head.path, line: head.line, column: 1 },
-      evidence: truncate(maskSecrets(files[first.f].lines[first.from].norm)),
-      recommendation: { messageKey: "dup001.fix", params: { copies: locs.length } },
-      verification: { messageKey: "dup.verify", params: { path: head.path, line: head.line } },
-      related: locs.slice(1).map(({ path, line, column }) => ({ path, line, column }))
+      confidence: allFile ? "high" : "medium",
+      messageKey,
+      params,
+      location: { path: c.doc.path, line: c.line, column: 1 },
+      evidence: truncate(maskSecrets(c.text)),
+      recommendation: { messageKey: `${messageKey}.fix`, params },
+      verification: { messageKey: "doc002.verify", params: {} }
     });
   }
-  if (generated.length) {
-    const first = generated[0];
-    findings.push({
-      id: `DUP-001-${fnv1a(`generated:${generated.map((g) => g.path).join("|")}`)}`,
-      ruleId: "DUP-001",
-      severity: "info",
-      confidence: "high",
-      messageKey: "dup001.generated",
-      params: { count: generated.length, examples: generated.slice(0, 3).map((g) => g.path).join(", ") + (generated.length > 3 ? ", \u2026" : "") },
-      location: { path: first.path, line: 1, column: 1 },
-      evidence: truncate(maskSecrets((first.text.split(/\r?\n/).find((l) => l.trim()) ?? "").trim())),
-      recommendation: { messageKey: "dup001.generated.fix", params: {} },
-      verification: { messageKey: "dup.verify", params: { path: first.path, line: 1 } }
-    });
+  return { ...base2, unverified: [], status: findings.length ? "fail" : "pass", eligible: claims2.length, inspected: claims2.length, findings, reason: null };
+}
+
+// ../core/src/rules/tsconfig-paths.ts
+var CONFIG_NAME = /(^|\/)(tsconfig|jsconfig)(\.[\w.-]+)?\.json$/;
+function parseJsonc(text3) {
+  let out = "";
+  for (let i = 0; i < text3.length; i++) {
+    const c = text3[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text3.length && text3[j] !== '"' && text3[j] !== "\n") j += text3[j] === "\\" ? 2 : 1;
+      out += text3.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text3[i + 1] === "/") {
+      while (i < text3.length && text3[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text3[i + 1] === "*") {
+      const e = text3.indexOf("*/", i + 2);
+      i = e < 0 ? text3.length : e + 1;
+    } else if (c === "," && /^\s*[}\]]/.test(text3.slice(i + 1).replace(/^(\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*/, ""))) {
+    } else out += c;
   }
+  try {
+    return JSON.parse(out);
+  } catch {
+    return null;
+  }
+}
+function join2(dir, rel) {
+  const parts = dir ? dir.split("/") : [];
+  for (const seg of rel.replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(seg);
+  }
+  return parts.join("/");
+}
+var dirOf2 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+var strings = (v) => typeof v === "string" ? [v] : Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+function readConfig(path, text3) {
+  const json = parseJsonc(text3);
+  if (!json || typeof json !== "object") return null;
+  const j = json;
+  const co = j.compilerOptions && typeof j.compilerOptions === "object" ? j.compilerOptions : {};
+  const paths = co.paths && typeof co.paths === "object" ? Object.fromEntries(Object.entries(co.paths).map(([k, v]) => [k, strings(v)])) : void 0;
+  const refs = Array.isArray(j.references) ? j.references.map((r) => r && typeof r === "object" ? r.path : void 0).filter((p) => typeof p === "string") : [];
   return {
-    metrics: { codeLines, duplicatedLines: dupLines.size },
-    rule: {
-      ruleId: "DUP-001",
-      status: files.length === 0 && !findings.length ? "skipped" : findings.length ? "fail" : "pass",
-      eligible: files.length,
-      inspected: files.length,
-      findings,
-      unverified: [],
-      reason: files.length ? clusters.length > MAX_FINDINGS ? "dup.reason.capped" : null : "dup.reason.noCode",
-      scopeKey: "dup001.scope"
+    dir: dirOf2(path),
+    extends: strings(j.extends),
+    references: refs,
+    ...Array.isArray(j.include) ? { include: strings(j.include) } : {},
+    ...Array.isArray(j.files) ? { files: strings(j.files) } : {},
+    ...typeof co.baseUrl === "string" ? { baseUrl: co.baseUrl } : {},
+    ...paths ? { paths } : {}
+  };
+}
+function configPath(dir, ref, configs) {
+  if (!ref.startsWith("./") && !ref.startsWith("../") && ref !== "." && ref !== "..") return null;
+  const p = join2(dir, ref);
+  if (p === null) return null;
+  for (const c of [p, `${p}.json`, p ? `${p}/tsconfig.json` : "tsconfig.json"]) if (configs.has(c)) return c;
+  return null;
+}
+function includes(cfg, file) {
+  if (!cfg.include) return cfg.files ? cfg.files.some((f) => join2(cfg.dir, f) === file) : true;
+  return cfg.include.some((pattern) => {
+    const p = join2(cfg.dir, pattern);
+    if (p === null) return false;
+    if (!/[*?]/.test(p)) return file === p || file.startsWith(p ? `${p}/` : "");
+    const re = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*(\/|$)/g, (_m, slash) => slash ? "<ANY_DIRS>" : "<ANY>").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/<ANY_DIRS>/g, "(?:.*/)?").replace(/<ANY>/g, ".*");
+    return new RegExp(`^${re}$`).test(file);
+  });
+}
+function createAliasResolver(docs) {
+  const configs = /* @__PURE__ */ new Map();
+  const jsonDocs = new Map(docs.filter((d) => d.path.endsWith(".json") && !/(^|\/)node_modules\//.test(d.path)).map((d) => [d.path, d.text]));
+  for (const [path, text3] of jsonDocs) {
+    if (!CONFIG_NAME.test(path)) continue;
+    const c = readConfig(path, text3);
+    if (c) configs.set(path, c);
+  }
+  const pending = [...configs.values()];
+  while (pending.length) {
+    const c = pending.pop();
+    for (const ref of [...c.extends, ...c.references]) {
+      const p = ref.startsWith("./") || ref.startsWith("../") ? join2(c.dir, ref) : null;
+      for (const q of p === null ? [] : [p, `${p}.json`]) {
+        if (configs.has(q) || !jsonDocs.has(q)) continue;
+        const r = readConfig(q, jsonDocs.get(q));
+        if (r) {
+          configs.set(q, r);
+          pending.push(r);
+        }
+      }
     }
+  }
+  if (![...configs.values()].some((c) => c.paths || c.baseUrl)) return null;
+  const effCache = /* @__PURE__ */ new Map();
+  const effective = (path, depth = 0) => {
+    const hit = effCache.get(path);
+    if (hit) return hit;
+    const cfg = configs.get(path);
+    let eff = {};
+    if (depth < 8) for (const e of cfg.extends) {
+      const p = configPath(cfg.dir, e, configs);
+      if (p && p !== path) eff = { ...eff, ...effective(p, depth + 1) };
+    }
+    const b = cfg.baseUrl === void 0 ? null : join2(cfg.dir, cfg.baseUrl);
+    if (b !== null) eff = { ...eff, baseUrl: b };
+    if (cfg.paths) eff = { ...eff, paths: cfg.paths, pathsDir: cfg.dir };
+    effCache.set(path, eff);
+    return eff;
+  };
+  const forFile = /* @__PURE__ */ new Map();
+  const configFor = (file) => {
+    if (forFile.has(file)) return forFile.get(file);
+    const dir = dirOf2(file);
+    let found = null;
+    for (let d = dir; d !== null; d = d ? dirOf2(d) : null) {
+      const p = [`${d ? `${d}/` : ""}tsconfig.json`, `${d ? `${d}/` : ""}jsconfig.json`].find((c) => configs.has(c));
+      if (!p) continue;
+      const own3 = effective(p);
+      if (own3.paths || own3.baseUrl !== void 0) found = own3;
+      else {
+        const refs = configs.get(p).references.map((r) => configPath(configs.get(p).dir, r, configs)).filter((r) => Boolean(r));
+        const ref = refs.find((r) => includes(configs.get(r), file) && (effective(r).paths || effective(r).baseUrl !== void 0));
+        found = ref ? effective(ref) : null;
+      }
+      break;
+    }
+    forFile.set(file, found);
+    return found;
+  };
+  return (from, spec) => {
+    const eff = configFor(from);
+    if (!eff) return null;
+    const base2 = eff.baseUrl ?? eff.pathsDir;
+    if (eff.paths && base2 !== void 0) {
+      let best = null;
+      for (const [pattern, targets] of Object.entries(eff.paths)) {
+        const star = pattern.indexOf("*");
+        if (star < 0) {
+          if (pattern === spec) {
+            best = { targets, star: "", prefix: Infinity };
+            break;
+          }
+          continue;
+        }
+        const pre = pattern.slice(0, star);
+        const suf = pattern.slice(star + 1);
+        if (spec.length >= pre.length + suf.length && spec.startsWith(pre) && spec.endsWith(suf) && (!best || pre.length > best.prefix))
+          best = { targets, star: spec.slice(pre.length, spec.length - suf.length), prefix: pre.length };
+      }
+      if (best) {
+        const candidates = best.targets.map((t2) => join2(base2, t2.replace("*", () => best.star))).filter((p) => p !== null);
+        return { candidates, matched: best.prefix > 0 };
+      }
+    }
+    if (eff.baseUrl !== void 0) {
+      const p = join2(eff.baseUrl, spec);
+      if (p !== null) return { candidates: [p], matched: false };
+    }
+    return null;
   };
 }
 
+// ../core/src/rules/workspaces.ts
+var dirOf3 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+function join3(dir, rel) {
+  const parts = dir ? dir.split("/") : [];
+  for (const seg of rel.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(seg);
+  }
+  return parts.join("/");
+}
+function stripComment(line) {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+var unquote2 = (s) => s.trim().replace(/^(['"])(.*)\1$/, "$2");
+function pnpmGlobs(text3) {
+  const out = [];
+  let mode = "none";
+  let flow3 = "";
+  const endFlow = () => {
+    for (const g of flow3.slice(flow3.indexOf("[") + 1, flow3.lastIndexOf("]")).split(",")) if (unquote2(g)) out.push(unquote2(g));
+    mode = "none";
+  };
+  for (const raw of text3.split("\n")) {
+    const line = stripComment(raw).trimEnd();
+    if (mode === "flow") {
+      flow3 += ` ${line}`;
+      if (line.includes("]")) endFlow();
+      continue;
+    }
+    const key = /^packages\s*:(.*)$/.exec(line);
+    if (key) {
+      flow3 = key[1].trim();
+      if (!flow3.startsWith("[")) mode = "block";
+      else if (flow3.includes("]")) endFlow();
+      else mode = "flow";
+      continue;
+    }
+    if (mode !== "block") continue;
+    const item = /^\s*-\s*(.+)$/.exec(line);
+    if (item) out.push(unquote2(item[1]));
+    else if (line.trim() && !/^\s/.test(line)) mode = "none";
+  }
+  return out;
+}
+function globToRegExp(glob) {
+  const g = glob.replace(/^\.\//, "").replace(/\/+$/, "");
+  const re = g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\/\*\*$/, "<TAIL>").replace(/\*\*\//g, "<DIRS>").replace(/\*\*/g, "<ANY>").replace(/\*/g, "[^/]+").replace(/\?/g, "[^/]").replace(/<TAIL>/g, "(?:/.*)?").replace(/<DIRS>/g, "(?:.*/)?").replace(/<ANY>/g, ".*");
+  return new RegExp(`^${re}$`);
+}
+function pickTargets(value) {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(pickTargets);
+  if (value && typeof value === "object") {
+    const o = value;
+    const order = ["source", "development", "import", "module", "browser", "node", "default", "require", "types"];
+    return [...order.filter((k) => k in o), ...Object.keys(o).filter((k) => !order.includes(k))].flatMap((k) => pickTargets(o[k]));
+  }
+  return [];
+}
+function exportTargets(exports, sub) {
+  const key = sub ? `./${sub}` : ".";
+  const isMap = exports && typeof exports === "object" && !Array.isArray(exports) && Object.keys(exports).some((k) => k.startsWith("."));
+  if (!isMap) return key === "." ? pickTargets(exports) : void 0;
+  const map = exports;
+  if (key in map) return pickTargets(map[key]);
+  let best = null;
+  for (const [k, v] of Object.entries(map)) {
+    const star = k.indexOf("*");
+    if (star < 0) continue;
+    const pre = k.slice(0, star);
+    const suf = k.slice(star + 1);
+    if (key.startsWith(pre) && key.endsWith(suf) && key.length >= pre.length + suf.length && (!best || pre.length > best.prefix))
+      best = { targets: pickTargets(v), star: key.slice(pre.length, key.length - suf.length), prefix: pre.length };
+  }
+  return best ? best.targets.map((t2) => t2.split("*").join(best.star)) : void 0;
+}
+function createWorkspaceResolver(docs) {
+  const globs = [];
+  for (const d of docs) {
+    if (/(^|\/)node_modules\//.test(d.path)) continue;
+    const base2 = dirOf3(d.path);
+    let list2 = [];
+    if (/(^|\/)pnpm-workspace\.ya?ml$/.test(d.path)) list2 = pnpmGlobs(d.text);
+    else if (/(^|\/)package\.json$/.test(d.path)) {
+      try {
+        const ws = JSON.parse(d.text).workspaces;
+        const arr = Array.isArray(ws) ? ws : ws && typeof ws === "object" ? ws.packages : void 0;
+        if (Array.isArray(arr)) list2 = arr.filter((x) => typeof x === "string");
+      } catch {
+      }
+    }
+    for (const g of list2) {
+      const negate = g.startsWith("!");
+      const pattern = join3(base2, negate ? g.slice(1) : g);
+      if (pattern !== null) globs.push({ dir: base2, re: globToRegExp(pattern), negate });
+    }
+  }
+  if (!globs.length) return null;
+  const packages = /* @__PURE__ */ new Map();
+  const duplicates = /* @__PURE__ */ new Set();
+  for (const d of docs) {
+    if (!/(^|\/)package\.json$/.test(d.path) || /(^|\/)node_modules\//.test(d.path)) continue;
+    const dir = dirOf3(d.path);
+    const inWs = globs.some((g) => !g.negate && g.re.test(dir)) && !globs.some((g) => g.negate && g.re.test(dir));
+    if (!inWs) continue;
+    try {
+      const j = JSON.parse(d.text);
+      if (typeof j.name !== "string") continue;
+      if (packages.has(j.name)) {
+        duplicates.add(j.name);
+        continue;
+      }
+      const entries = ["source", "module", "main"].map((k) => j[k]).filter((v) => typeof v === "string");
+      packages.set(j.name, { dir, ...j.exports !== void 0 ? { exports: j.exports } : {}, entries });
+    } catch {
+    }
+  }
+  for (const name of duplicates) packages.delete(name);
+  if (!packages.size) return null;
+  return (spec) => {
+    const parts = spec.split("/");
+    const nameLen = spec.startsWith("@") ? 2 : 1;
+    const name = parts.slice(0, nameLen).join("/");
+    const pkg = packages.get(name);
+    if (!pkg) return null;
+    const sub = parts.slice(nameLen).join("/");
+    if (pkg.exports !== void 0) {
+      return (exportTargets(pkg.exports, sub) ?? []).map((t2) => join3(pkg.dir, t2)).filter((p) => p !== null);
+    }
+    if (sub) {
+      const p = join3(pkg.dir, sub);
+      return p === null ? [] : [p];
+    }
+    return [...pkg.entries.map((e) => join3(pkg.dir, e)).filter((p) => p !== null), pkg.dir ? `${pkg.dir}/index` : "index"];
+  };
+}
+
+// ../core/src/rules/python-imports.ts
+var isPythonModulePath = (path) => /\.py$/.test(path) && !/(^|\/)(\.?venv|env|site-packages|__pycache__|node_modules|\.tox|\.nox|\.eggs|build|dist|vendor)\//.test(path);
+function scanPython(text3) {
+  const out = text3.split("");
+  const inString = /* @__PURE__ */ new Set();
+  let i = 0;
+  const blank = (from, to) => {
+    for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  while (i < text3.length) {
+    const ch = text3[i];
+    if (ch === "#") {
+      const end = text3.indexOf("\n", i);
+      const stop = end < 0 ? text3.length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const triple = text3.startsWith(ch.repeat(3), i);
+      const q = triple ? ch.repeat(3) : ch;
+      let j = i + q.length;
+      while (j < text3.length) {
+        if (text3[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text3.startsWith(q, j)) break;
+        if (!triple && text3[j] === "\n") break;
+        j++;
+      }
+      const end = Math.min(text3.length, text3.startsWith(q, j) ? j + q.length : j);
+      blank(i + q.length, Math.max(i + q.length, end - (text3.startsWith(q, j) ? q.length : 0)));
+      if (triple) {
+        let line = text3.slice(0, i).split("\n").length - 1;
+        for (let k = i; k < end; k++) if (text3[k] === "\n") inString.add(++line);
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return { masked: out.join(""), inString };
+}
+function pythonImportStatements(source) {
+  const { masked, inString } = scanPython(source);
+  const lines2 = masked.split("\n");
+  const out = [];
+  const stack = [];
+  let i = 0;
+  while (i < lines2.length) {
+    const start = i;
+    let text3 = lines2[i];
+    let depth = 0;
+    for (; ; ) {
+      for (const c of lines2[i]) {
+        if (c === "(" || c === "[" || c === "{") depth++;
+        else if (c === ")" || c === "]" || c === "}") depth = Math.max(0, depth - 1);
+      }
+      if ((depth > 0 || /\\\s*$/.test(lines2[i]) || inString.has(i + 1)) && i + 1 < lines2.length) {
+        i++;
+        text3 = `${text3.replace(/\\\s*$/, " ")} ${lines2[i]}`;
+        continue;
+      }
+      break;
+    }
+    i++;
+    if (!text3.trim()) continue;
+    const lead = /^[ \t]*/.exec(text3)[0];
+    const indent = lead.replace(/\t/g, "        ").length;
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const deferredHere = stack.some((s) => s.deferred);
+    const guardedHere = stack.some((s) => s.guard);
+    const body = text3.trim();
+    const header = /^(?:async\s+)?def\b|^if\s+(?:typing\.)?TYPE_CHECKING\s*:/.exec(body);
+    const tryHeader = /^try\s*:/.test(body);
+    let inlineLoads = null;
+    let offset = lead.length;
+    for (const part of body.split(";")) {
+      const column = offset + (part.length - part.trimStart().length) + 1;
+      offset += part.length + 1;
+      let s = part.trim();
+      let loads = inlineLoads ?? !deferredHere;
+      const inline = inlineLoads === null ? /^(?:(?:async\s+)?def\b[^:]*(?:\([^)]*\))?[^:]*|if\s+(?:typing\.)?TYPE_CHECKING\s*|(?:if|elif|else|try|except|finally|with|class|for|while)\b[^:]*):\s*(.+)$/.exec(s) : null;
+      if (inline) {
+        if (header) loads = false;
+        inlineLoads = loads;
+        s = inline[1];
+      }
+      if (/^(?:from\s+[\w.]+\s+import\b|import\s+[\w.])/.test(s)) out.push({ text: s, line: start + 1, column, loads, guarded: guardedHere || tryHeader && !!inline });
+    }
+    if (/:\s*$/.test(body)) stack.push({ indent, deferred: !!header, guard: tryHeader });
+  }
+  return out;
+}
+function parse2(s) {
+  let m = /^from\s+(\.*)([\w.]*)\s+import\s+(.+)$/.exec(s.replace(/\s+/g, " "));
+  if (m) {
+    const names = m[3].replace(/[()]/g, " ").split(",").map((n) => n.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean);
+    return [{ dots: m[1].length, module: m[2] ? m[2].split(".").filter(Boolean) : [], names, spec: `${m[1]}${m[2]}` }];
+  }
+  m = /^import\s+(.+)$/.exec(s.replace(/\s+/g, " "));
+  if (!m) return [];
+  return m[1].replace(/[()]/g, " ").split(",").map((n) => n.trim().split(/\s+as\s+/)[0].trim()).filter((n) => /^[\w.]+$/.test(n)).map((n) => ({ dots: 0, module: n.split("."), names: [], spec: n }));
+}
+var GENERATED2 = /^_{0,2}version$/;
+var DYNAMIC_INIT = /\bimport\s+\*|\bdef\s+__getattr__\b|\bglobals\(\)|__all__\s*(?:\+=|=)[^\n]*\.__all__/;
+function pythonImports(docs, files) {
+  const mods = docs.filter((d) => isPythonModulePath(d.path));
+  const textOf = new Map(docs.map((d) => [d.path, d.text]));
+  const all2 = [...files];
+  const dirs = /* @__PURE__ */ new Set();
+  for (const f of all2) {
+    const parts = f.split("/");
+    for (let k = 1; k < parts.length; k++) dirs.add(parts.slice(0, k).join("/"));
+  }
+  const join7 = (a, b) => a ? `${a}/${b}` : b;
+  const dirOf6 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+  const has = (p) => files.has(p);
+  const pyDirs = new Set(
+    all2.filter(isPythonModulePath).flatMap((f) => {
+      const parts = f.split("/");
+      return parts.slice(0, -1).map((_, k) => parts.slice(0, k + 1).join("/"));
+    })
+  );
+  const compiled = new Set(
+    all2.filter((f) => /\.(pyi|pyx|pxd|so|pyd)$/.test(f)).map((f) => join7(dirOf6(f), f.slice(f.lastIndexOf("/") + 1).split(".")[0]))
+  );
+  const roots = /* @__PURE__ */ new Set([""]);
+  const addRoot = (r) => {
+    if (!has(join7(r, "__init__.py"))) roots.add(r);
+  };
+  if (dirs.has("src")) addRoot("src");
+  for (const f of all2)
+    if (/(^|\/)(pyproject\.toml|setup\.py|setup\.cfg)$/.test(f)) {
+      const d = dirOf6(f);
+      roots.add(d);
+      if (dirs.has(join7(d, "src"))) addRoot(join7(d, "src"));
+    }
+  const rootList = [...roots].sort((a, b) => b.length - a.length);
+  const rootOf = (file) => rootList.find((r) => r === "" || file.startsWith(`${r}/`)) ?? "";
+  const step = (dir, name) => {
+    const d = join7(dir, name);
+    if (has(`${d}/__init__.py`)) return { kind: "package", dir: d, init: `${d}/__init__.py` };
+    if (has(`${d}.py`)) return { kind: "module", file: `${d}.py` };
+    if (pyDirs.has(d)) return { kind: "package", dir: d, init: null };
+    if (compiled.has(d)) return { kind: "module", file: null };
+    return null;
+  };
+  const edges = /* @__PURE__ */ new Map();
+  const broken = [];
+  let imports = 0;
+  for (const doc of mods) {
+    const list2 = [];
+    const add2 = (to, ref) => {
+      if (to !== doc.path && !list2.some((e) => e.to === to)) list2.push({ to, ref });
+    };
+    const ancestor = (init) => {
+      const d = dirOf6(init);
+      return d === "" || doc.path.startsWith(`${d}/`);
+    };
+    for (const st of pythonImportStatements(doc.text)) {
+      for (const p of parse2(st.text)) {
+        const ref = { spec: p.spec, line: st.line, column: st.column, text: st.text };
+        const fail = (wanted) => {
+          if (!st.guarded) broken.push({ path: doc.path, ref, wanted });
+        };
+        const targets = [];
+        let base2;
+        const chain = p.module;
+        if (p.dots > 0) {
+          const root = rootOf(doc.path);
+          const pkg = dirOf6(doc.path);
+          const depth = (root ? pkg.slice(root.length + 1) : pkg).split("/").filter(Boolean).length + (has(join7(root, "__init__.py")) ? 1 : 0);
+          if (p.dots > depth) {
+            fail(null);
+            continue;
+          }
+          const parts = pkg.split("/").filter(Boolean);
+          base2 = parts.slice(0, Math.max(0, parts.length - (p.dots - 1))).join("/");
+        } else {
+          const own3 = rootOf(doc.path);
+          const first = chain[0];
+          base2 = [own3, ...rootList.filter((r) => r !== own3)].find((r) => step(r, first) !== null) ?? null;
+          if (base2 === null) continue;
+        }
+        let dir = base2;
+        let pkgInit = p.dots > 0 && has(join7(base2, "__init__.py")) ? join7(base2, "__init__.py") : null;
+        let pkgDir = base2;
+        let bad = false;
+        for (const name of chain) {
+          const s = step(dir, name);
+          if (!s) {
+            bad = !GENERATED2.test(name);
+            if (!bad) pkgDir = null;
+            break;
+          }
+          if (s.kind === "module") {
+            if (s.file) targets.push(s.file);
+            pkgDir = null;
+            pkgInit = null;
+            break;
+          }
+          if (s.init && !ancestor(s.init)) targets.push(s.init);
+          dir = s.dir;
+          pkgDir = s.dir;
+          pkgInit = s.init;
+        }
+        if (bad) {
+          if (p.dots > 0) fail(join7(base2, chain.join("/")));
+          continue;
+        }
+        let missingName = null;
+        let nameFromInit = false;
+        if (pkgDir !== null)
+          for (const name of p.names) {
+            if (name === "*") {
+              nameFromInit = true;
+              continue;
+            }
+            const s = step(pkgDir, name);
+            if (s) {
+              const t2 = s.kind === "module" ? s.file : s.init;
+              if (t2) targets.push(t2);
+              continue;
+            }
+            nameFromInit = true;
+            const init = pkgInit === null ? void 0 : textOf.get(pkgInit);
+            const missing = pkgInit === null || init !== void 0 && !DYNAMIC_INIT.test(init) && !new RegExp(`\\b${name}\\b`).test(init);
+            if (p.dots > 0 && missing && !GENERATED2.test(name)) missingName ??= join7(pkgDir, name);
+          }
+        if (missingName !== null) fail(missingName);
+        if (nameFromInit && pkgInit) targets.push(pkgInit);
+        if (!st.loads) continue;
+        const real = targets.filter((t2) => t2 !== doc.path);
+        if (real.length) imports++;
+        for (const t2 of real) add2(t2, ref);
+      }
+    }
+    edges.set(doc.path, list2);
+  }
+  return { edges, broken, imports };
+}
+
 // ../core/src/rules/architecture.ts
-var MODULE_EXT = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte"];
+var MODULE_EXT = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro"];
 var MODULE_SET = new Set(MODULE_EXT);
 var RESOLVE_EXT = [...MODULE_EXT, "json", "d.ts"];
 var MAX_FINDINGS2 = 50;
+var NPM_NAME = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(\/|$)/i;
 function isModulePath(path) {
   return MODULE_SET.has(extensionOf(path)) && !/\.d\.[mc]?ts$/.test(path) && !/(^|\/)(vendor|dist|build)\//.test(path) && !/\.min\.js$/.test(path);
 }
@@ -8677,26 +10878,101 @@ function maskSource(text3) {
       while (j < n && text3[j] !== c && !(c !== "`" && text3[j] === "\n")) j += text3[j] === "\\" ? 2 : 1;
       blank(i + 1, Math.min(j, n), "x");
       i = j + 1;
+    } else if (c === "/" && regexCanStart(out, i)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < n && text3[j] !== "\n" && (inClass || text3[j] !== "/")) {
+        if (text3[j] === "[") inClass = true;
+        else if (text3[j] === "]") inClass = false;
+        j += text3[j] === "\\" && text3[j + 1] !== "\n" ? 2 : 1;
+      }
+      if (j < n && text3[j] === "/") {
+        blank(i + 1, j, "x");
+        i = j + 1;
+      } else i++;
     } else i++;
   }
   return out.join("");
 }
-function extractImports(text3) {
-  const src = maskSource(text3);
-  const lines = text3.split("\n");
+function regexCanStart(out, i) {
+  let k = i - 1;
+  while (k >= 0 && /\s/.test(out[k])) k--;
+  if (k < 0 || "(,=:[!&|?{;+-*%~^".includes(out[k])) return true;
+  if (out[k] === ">" && out[k - 1] === "=") return true;
+  const word = /(?:^|[^\w$])(return|typeof|case|do|else|in|of|void|yield|await|throw|delete|new)$/.exec(out.slice(Math.max(0, k - 9), k + 1).join(""));
+  return Boolean(word);
+}
+function astroScriptText(text3) {
+  const keep = [];
+  const fence = /^\uFEFF?\s*---[ \t]*\r?\n/.exec(text3);
+  if (fence) {
+    const close = /^---[ \t]*\r?$/m.exec(text3.slice(fence[0].length));
+    keep.push([fence[0].length, close ? fence[0].length + close.index : text3.length]);
+  }
+  const { start: bodyStart, text: body } = astroBody(text3);
+  const scriptRe = /<script(\s[^>]*?)?(\/>|>([\s\S]*?)<\/script\s*>)/gi;
+  for (let m = scriptRe.exec(body); m; m = scriptRe.exec(body)) {
+    if (m[1]?.trim() || m[3] === void 0) continue;
+    const start = bodyStart + m.index + m[0].indexOf(">") + 1;
+    keep.push([start, start + m[3].length]);
+  }
+  const out = text3.replace(/[^\n]/g, " ").split("");
+  for (const [a, b] of keep) for (let k = a; k < b; k++) out[k] = text3[k];
+  return out.join("");
+}
+function astroScriptSources(text3) {
+  const body = astroBody(text3);
+  const lines2 = text3.split("\n");
   const out = [];
-  const at = (index2, specStart, specEnd) => {
-    const before = src.slice(0, index2);
+  const scriptRe = /<script(\s[^>]*?)?(\/>|>([\s\S]*?)<\/script\s*>)/gi;
+  for (let m = scriptRe.exec(body.text); m; m = scriptRe.exec(body.text)) {
+    const src = /^\s+src\s*=\s*(["'])(\.{1,2}\/[^"'\n]*)\1\s*$/.exec(m[1] ?? "");
+    if (!src || m[3]?.trim()) continue;
+    const quote = body.start + m.index + "<script".length + m[1].indexOf(src[1] + src[2]);
+    const before = text3.slice(0, quote);
     const line = before.split("\n").length;
-    const column = index2 - before.lastIndexOf("\n");
-    out.push({ spec: text3.slice(specStart, specEnd), line, column, text: lines[line - 1] ?? "" });
+    out.push({ spec: src[2], line, column: quote - before.lastIndexOf("\n"), text: lines2[line - 1] ?? "" });
+  }
+  return out;
+}
+function astroBody(text3) {
+  const fence = /^\uFEFF?\s*---[ \t]*\r?\n/.exec(text3);
+  let start = 0;
+  if (fence) {
+    const m = /^---[ \t]*\r?$/m.exec(text3.slice(fence[0].length));
+    start = m ? fence[0].length + m.index + m[0].length : text3.length;
+  }
+  return { start, text: text3.slice(start).replace(/<!--[\s\S]*?(-->|$)/g, (c) => c.replace(/[^\n]/g, " ")) };
+}
+function extractImports(text3, opts = {}) {
+  const src = maskSource(text3);
+  const lines2 = text3.split("\n");
+  const out = [];
+  const pos = (index2) => {
+    const before = src.slice(0, index2);
+    return { line: before.split("\n").length, column: index2 - before.lastIndexOf("\n") };
   };
-  const fromRe = /(^|[;}\n])[ \t]*(import|export)\s+(type\s+)?([^;'"`]*?)\bfrom\s*(['"])(x+)\5/g;
+  const at = (index2, specStart, specEnd, kind) => {
+    const start = pos(index2);
+    const spec = pos(specStart - 1);
+    const { line, column } = spec.line === start.line ? start : spec;
+    out.push({ spec: text3.slice(specStart, specEnd), line, column, text: lines2[line - 1] ?? "", ...kind ? { kind } : {} });
+  };
+  const fromRe = /(^|[;}\n])[ \t]*(import|export)\s+(type\s+(?!from\b))?([^;'"`]*?)\bfrom\s*(['"])(x+)\5/g;
   for (let m = fromRe.exec(src); m; m = fromRe.exec(src)) {
-    if (m[3]) continue;
-    if (/^\s*type\s*\{/.test(m[4] ?? "")) continue;
+    const names = /^\s*\{([^}]*)\}\s*$/.exec(m[4] ?? "")?.[1]?.split(",").map((s) => s.trim()).filter(Boolean);
+    const typeName = (s) => /^type\s+(?!as\s+[\w$]+$)/.test(s);
+    const typeOnly = Boolean(m[3]) || /^\s*type\s*\{/.test(m[4] ?? "") || Boolean(names?.length && names.every(typeName));
+    if (typeOnly && !opts.all) continue;
     const specEnd = m.index + m[0].length - 1;
-    at(m.index + m[1].length, specEnd - m[6].length, specEnd);
+    at(m.index + m[1].length, specEnd - m[6].length, specEnd, typeOnly ? "type" : void 0);
+  }
+  if (opts.all) {
+    const dynRe = /(?<![.\w$])import\(\s*(['"])(x+)\1\s*[,)]/g;
+    for (let m = dynRe.exec(src); m; m = dynRe.exec(src)) {
+      const specStart = m.index + m[0].indexOf(m[1]) + 1;
+      at(m.index, specStart, specStart + m[2].length, "dynamic");
+    }
   }
   const sideRe = /(^|[;}\n])[ \t]*import\s*(['"])(x+)\2/g;
   for (let m = sideRe.exec(src); m; m = sideRe.exec(src)) {
@@ -8724,7 +11000,9 @@ function normalize(dir, spec) {
 function resolveImport(from, spec, files) {
   const dir = from.includes("/") ? from.slice(0, from.lastIndexOf("/")) : "";
   const base2 = normalize(dir, spec.split("?")[0]);
-  if (base2 === null) return null;
+  return base2 === null ? null : resolvePath(base2, files);
+}
+function resolvePath(base2, files) {
   const tries = [base2, ...RESOLVE_EXT.map((e) => `${base2}.${e}`), ...RESOLVE_EXT.map((e) => `${base2}/index.${e}`)];
   const js = /\.(m|c)?jsx?$/.exec(base2);
   if (js) {
@@ -8805,15 +11083,50 @@ function checkArchitecture(docs, index2) {
   const unverified = [];
   let imports = 0;
   let brokenTotal = 0;
+  const alias = createAliasResolver(docs);
+  const workspace = createWorkspaceResolver(docs);
+  const reportBroken = (path, ref) => {
+    brokenTotal++;
+    if (broken.length < MAX_FINDINGS2)
+      broken.push({
+        id: `ARC-002-${fnv1a(`${path}:${ref.line}:${ref.column}:${ref.spec}`)}`,
+        ruleId: "ARC-002",
+        severity: "medium",
+        confidence: "medium",
+        messageKey: "arc002.missing",
+        params: { spec: ref.spec },
+        location: { path, line: ref.line, column: ref.column },
+        evidence: truncate(maskSecrets(ref.text.trim())),
+        recommendation: { messageKey: "arc002.fix", params: { spec: ref.spec } },
+        verification: { messageKey: "arc.verify", params: { path, line: ref.line } }
+      });
+  };
   for (const doc of mods) {
     const edges = [];
-    for (const ref of extractImports(doc.text)) {
-      if (!ref.spec.startsWith("./") && !ref.spec.startsWith("../") && ref.spec !== "." && ref.spec !== "..") continue;
-      imports++;
-      const target = resolveImport(doc.path, ref.spec, index2.files);
+    const refs = doc.path.endsWith(".astro") ? [...extractImports(astroScriptText(doc.text), { all: true }), ...astroScriptSources(doc.text)].sort((a, b) => a.line - b.line || a.column - b.column) : extractImports(doc.text, { all: true });
+    for (const ref of refs) {
+      const relative = ref.spec.startsWith("./") || ref.spec.startsWith("../") || ref.spec === "." || ref.spec === "..";
+      const aliased = relative ? null : alias?.(doc.path, ref.spec.split("?")[0]);
+      if (!relative && !aliased) {
+        const hits = workspace?.(ref.spec.split("?")[0])?.map((c) => resolvePath(c, index2.files)) ?? [];
+        const found = hits.find((t2) => t2 && isModulePath(t2)) ?? hits.find((t2) => t2);
+        const runtime2 = !ref.kind && !ref.spec.includes("?");
+        if (found && runtime2) {
+          imports++;
+          if (isModulePath(found) && found !== doc.path && !edges.some((e) => e.to === found)) edges.push({ to: found, ref });
+        }
+        continue;
+      }
+      let target = null;
+      if (aliased) {
+        for (const c of aliased.candidates) if (target = resolvePath(c, index2.files)) break;
+        if (!target && (!aliased.matched || aliased.candidates.some((c) => c.split("/").includes("node_modules")) || NPM_NAME.test(ref.spec))) continue;
+      } else target = resolveImport(doc.path, ref.spec, index2.files);
+      const runtime = !ref.kind && !ref.spec.includes("?");
+      if (runtime) imports++;
       const location = { path: doc.path, line: ref.line, column: ref.column };
       if (!target) {
-        const wanted = normalize(doc.path.includes("/") ? doc.path.slice(0, doc.path.lastIndexOf("/")) : "", ref.spec.split("?")[0]);
+        const wanted = aliased ? aliased.candidates[0] ?? null : normalize(doc.path.includes("/") ? doc.path.slice(0, doc.path.lastIndexOf("/")) : "", ref.spec.split("?")[0]);
         if (wanted && (index2.ignoredDirectories ?? []).some((d) => wanted === d || wanted.startsWith(`${d}/`))) {
           unverified.push({ location, target: ref.spec, resolved: wanted, reasonKey: "arc002.unverified.ignored" });
           continue;
@@ -8822,30 +11135,30 @@ function checkArchitecture(docs, index2) {
           unverified.push({ location, target: ref.spec, resolved: ref.spec, reasonKey: "arc002.unverified.partialListing" });
           continue;
         }
-        brokenTotal++;
-        if (broken.length < MAX_FINDINGS2)
-          broken.push({
-            id: `ARC-002-${fnv1a(`${doc.path}:${ref.line}:${ref.column}:${ref.spec}`)}`,
-            ruleId: "ARC-002",
-            severity: "medium",
-            confidence: "medium",
-            messageKey: "arc002.missing",
-            params: { spec: ref.spec },
-            location,
-            evidence: truncate(maskSecrets(ref.text.trim())),
-            recommendation: { messageKey: "arc002.fix", params: { spec: ref.spec } },
-            verification: { messageKey: "arc.verify", params: { path: doc.path, line: ref.line } }
-          });
+        reportBroken(doc.path, ref);
         continue;
       }
-      if (isModulePath(target) && target !== doc.path && !edges.some((e) => e.to === target)) edges.push({ to: target, ref });
+      if (runtime && isModulePath(target) && target !== doc.path && !edges.some((e) => e.to === target)) edges.push({ to: target, ref });
     }
     graph.set(doc.path, edges);
   }
+  const py = pythonImports(docs, index2.files);
+  const pyMods = [...py.edges.keys()];
+  for (const [from, es] of py.edges) graph.set(from, es);
+  imports += py.imports;
+  for (const b of py.broken) {
+    const location = { path: b.path, line: b.ref.line, column: b.ref.column };
+    const wanted = b.wanted;
+    if (wanted !== null && (index2.ignoredDirectories ?? []).some((d) => wanted === d || wanted.startsWith(`${d}/`)))
+      unverified.push({ location, target: b.ref.spec, resolved: wanted, reasonKey: "arc002.unverified.ignored" });
+    else if (!index2.listComplete) unverified.push({ location, target: b.ref.spec, resolved: b.ref.spec, reasonKey: "arc002.unverified.partialListing" });
+    else reportBroken(b.path, b.ref);
+  }
+  const allMods = [...mods.map((d) => d.path), ...pyMods].sort();
   const cycles = [];
   let inCycles = 0;
   let cycleTotal = 0;
-  for (const comp of stronglyConnected(mods.map((d) => d.path), graph).filter((c) => c.length > 1).sort((a, b) => a[0] < b[0] ? -1 : 1)) {
+  for (const comp of stronglyConnected(allMods, graph).filter((c) => c.length > 1).sort((a, b) => a[0] < b[0] ? -1 : 1)) {
     inCycles += comp.length;
     cycleTotal++;
     if (cycles.length >= MAX_FINDINGS2) continue;
@@ -8866,24 +11179,234 @@ function checkArchitecture(docs, index2) {
       related: loop.slice(1).map((e, i) => ({ path: loop[i].to, line: e.ref.line, column: e.ref.column }))
     });
   }
-  const none = mods.length === 0;
+  const none = allMods.length === 0;
   const result = (ruleId, findings, total, scopeKey, extra) => ({
     ruleId,
     status: none ? "skipped" : findings.length ? "fail" : ruleId === "ARC-002" && unverified.length ? "partial" : "pass",
-    eligible: mods.length,
-    inspected: mods.length,
+    eligible: allMods.length,
+    inspected: allMods.length,
     findings,
     unverified: ruleId === "ARC-002" ? unverified : [],
     reason: none ? "arc.reason.noCode" : total > MAX_FINDINGS2 ? "arc.reason.capped" : extra ?? null,
     scopeKey
   });
   return {
-    metrics: { modules: mods.length, imports, inCycles },
+    metrics: { modules: allMods.length, imports, inCycles },
+    /** The load-order graph, as "from -> to" (used by the accuracy measurement). */
+    edges: [...graph].flatMap(([from, es]) => es.map((e) => `${from} -> ${e.to}`)),
     rules: [
       result("ARC-001", cycles, cycleTotal, "arc001.scope"),
       result("ARC-002", broken, brokenTotal, "arc002.scope", unverified.length ? "arc.reason.listIncomplete" : null)
     ]
   };
+}
+
+// ../core/src/rules/env-example.ts
+function isEnvExamplePath(path) {
+  const base2 = path.slice(path.lastIndexOf("/") + 1);
+  return /^\.env(\.[\w-]+)*\.(example|sample|template|dist|defaults)$/i.test(base2) || /^(example|sample)\.env$/i.test(base2);
+}
+function isEnvFilePath(path) {
+  const base2 = path.slice(path.lastIndexOf("/") + 1);
+  return /^\.env(\.[\w-]+)*$/i.test(base2) || isEnvExamplePath(path);
+}
+function envFileKeys(text3) {
+  const keys = /* @__PURE__ */ new Set();
+  for (const raw of text3.split(/\r?\n/)) {
+    const m = /^\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]/.exec(raw);
+    if (m) keys.add(m[1]);
+  }
+  return keys;
+}
+var NAME = "([A-Za-z_][A-Za-z0-9_]*)";
+var JS = [
+  new RegExp(`(?<![\\w.$>])process\\.env\\??\\.${NAME}\\b(?!\\s*(?:=(?!=)|\\+\\+|--|\\(|[+\\-*/%&|^]=|\\?\\?=|\\|\\|=|&&=))`, "g"),
+  new RegExp(`(?<![\\w.$>])process\\.env\\??\\.?\\[\\s*(['"\`])${NAME}\\1\\s*\\](?!\\s*=(?!=))`, "g"),
+  new RegExp(`(?<![\\w.$>])import\\.meta\\.env\\??\\.${NAME}\\b(?!\\s*=(?!=))`, "g"),
+  new RegExp(`(?<![\\w.$>])import\\.meta\\.env\\??\\.?\\[\\s*(['"\`])${NAME}\\1\\s*\\]`, "g"),
+  new RegExp(`(?<![\\w.$>])Deno\\.env\\.get\\(\\s*(['"\`])${NAME}\\1`, "g"),
+  new RegExp(`(?<![\\w.$>])Bun\\.env\\.${NAME}\\b(?!\\s*=(?!=))`, "g")
+];
+var PY2 = [
+  new RegExp(`(?<![\\w.$>])os\\.environ\\s*\\[\\s*(['"])${NAME}\\1\\s*\\](?!\\s*=(?!=))`, "g"),
+  new RegExp(`(?<![\\w.$>])os\\.environ\\.get\\(\\s*(['"])${NAME}\\1`, "g"),
+  new RegExp(`(?<![\\w.$>])os\\.getenv\\(\\s*(['"])${NAME}\\1`, "g")
+];
+var GO = [new RegExp(`(?<![\\w.$>])os\\.(?:Getenv|LookupEnv)\\(\\s*"${NAME}"`, "g")];
+var RB = [new RegExp(`(?<![\\w.$>])ENV\\s*\\[\\s*(['"])${NAME}\\1\\s*\\](?!\\s*=(?!=))`, "g"), new RegExp(`(?<![\\w.$>])ENV\\.fetch\\(\\s*(['"])${NAME}\\1`, "g")];
+var PHP = [
+  new RegExp(`(?<![\\w.$>])getenv\\(\\s*(['"])${NAME}\\1`, "g"),
+  new RegExp(`(?<![\\w.$>])\\$_(?:ENV|SERVER)\\s*\\[\\s*(['"])${NAME}\\1\\s*\\](?!\\s*=(?!=))`, "g"),
+  new RegExp(`(?<![\\w>:$])env\\(\\s*(['"])${NAME}\\1`, "g")
+];
+var RS = [new RegExp(`(?<![\\w.$>])env::var(?:_os)?\\(\\s*"${NAME}"`, "g")];
+var JVM2 = [new RegExp(`(?<![\\w.$>])System\\.getenv\\(\\s*"${NAME}"`, "g")];
+var CS = [new RegExp(`(?<![\\w.$>])Environment\\.GetEnvironmentVariable\\(\\s*"${NAME}"`, "g")];
+function patternsFor(path) {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  if (["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "vue", "svelte", "astro"].includes(ext)) return JS;
+  if (ext === "py") return PY2;
+  if (ext === "go") return GO;
+  if (ext === "rb" || ext === "rake") return RB;
+  if (ext === "php") return PHP;
+  if (ext === "rs") return RS;
+  if (["java", "kt", "kts", "scala", "groovy"].includes(ext)) return JVM2;
+  if (ext === "cs") return CS;
+  return [];
+}
+function isEnvCodePath(path) {
+  return patternsFor(path).length > 0 && !/\.min\.js$/.test(path) && !/(^|\/)(vendor|dist|build|node_modules)\//.test(path);
+}
+var DESTRUCTURE = /\{([^{}]*)\}\s*=\s*(?:process\.env|import\.meta\.env)\b/g;
+var SLASH_COMMENT = /^\s*(\/\/|\*|\/\*)/;
+var HASH_COMMENT = /^\s*#/;
+var MAX_LINE = 2e3;
+function syntaxFor(path) {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  if (["py"].includes(ext)) return { quotes: `'"`, comments: ["#"], lang: "py", commentLine: HASH_COMMENT };
+  if (["rb", "rake"].includes(ext)) return { quotes: `'"`, comments: ["#"], lang: "rb", commentLine: HASH_COMMENT };
+  if (ext === "php") return { quotes: `'"`, comments: ["//", "#"], lang: "other", commentLine: /^\s*(\/\/|#|\*|\/\*)/ };
+  if (ext === "go") return { quotes: '"`', comments: ["//"], lang: "other", commentLine: SLASH_COMMENT };
+  if (["rs", "java", "kt", "kts", "scala", "groovy", "cs"].includes(ext)) return { quotes: '"', comments: ["//"], lang: "other", commentLine: SLASH_COMMENT };
+  return { quotes: `'"\``, comments: ["//"], lang: "js", commentLine: SLASH_COMMENT };
+}
+function isCodeAt(line, at, syn) {
+  const stack = [];
+  for (let i = 0; i < at; i++) {
+    const c = line[i];
+    const top = stack[stack.length - 1];
+    if (top !== void 0 && top !== "}") {
+      if (c === "\\") {
+        i++;
+        continue;
+      }
+      if (c === top[0]) {
+        stack.pop();
+        continue;
+      }
+      if (top === "`" && syn.lang === "js" && c === "$" && line[i + 1] === "{") {
+        i++;
+        stack.push("}");
+      } else if (top.endsWith("f") && c === "{") {
+        if (line[i + 1] === "{") i++;
+        else stack.push("}");
+      } else if (syn.lang === "rb" && top === '"' && c === "#" && line[i + 1] === "{") {
+        i++;
+        stack.push("}");
+      }
+      continue;
+    }
+    if (syn.comments.some((m) => line.startsWith(m, i))) return false;
+    if (c === "}" && top === "}") stack.pop();
+    else if (c === "{" && top === "}") stack.push("}");
+    else if (syn.quotes.includes(c)) {
+      const fstring = syn.lang === "py" && /(^|[^\w])[rRbB]?[fF][rR]?$/.test(line.slice(Math.max(0, i - 3), i));
+      stack.push(c + (fstring ? "f" : ""));
+    }
+  }
+  return !stack.length || stack[stack.length - 1] === "}";
+}
+function envUses(doc) {
+  const patterns = patternsFor(doc.path);
+  if (!patterns.length) return [];
+  const syn = syntaxFor(doc.path);
+  const lines2 = doc.text.split(/\r?\n/);
+  const starts = [];
+  let off = 0;
+  for (const l of lines2) {
+    starts.push(off);
+    off += l.length + 1;
+  }
+  const text3 = lines2.join("\n");
+  const lineAt = (i) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = lo + hi + 1 >> 1;
+      if (starts[mid] <= i) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+  const out = [];
+  const add2 = (name, expr, at) => {
+    const el = lineAt(expr);
+    if (lines2[el].length > MAX_LINE || syn.commentLine.test(lines2[el]) || !isCodeAt(lines2[el], expr - starts[el], syn)) return;
+    const li = lineAt(at);
+    if (syn.commentLine.test(lines2[li])) return;
+    out.push({ name, path: doc.path, line: li + 1, column: at - starts[li] + 1, text: lines2[li] });
+  };
+  for (const re of patterns) {
+    re.lastIndex = 0;
+    for (let m = re.exec(text3); m; m = re.exec(text3)) {
+      const name = m[m.length - 1];
+      add2(name, m.index, m.index + m[0].lastIndexOf(name));
+    }
+  }
+  if (patterns === JS) {
+    DESTRUCTURE.lastIndex = 0;
+    for (let m = DESTRUCTURE.exec(text3); m; m = DESTRUCTURE.exec(text3)) {
+      let at = m.index + 1;
+      for (const part of m[1].split(",")) {
+        const key = /^(\s*)([A-Za-z_][A-Za-z0-9_]*)/.exec(part);
+        if (key) add2(key[2], m.index, at + key[1].length);
+        at += part.length + 1;
+      }
+    }
+  }
+  return out.sort((a, b) => a.line - b.line || a.column - b.column);
+}
+var PROVIDED = /* @__PURE__ */ new Set([
+  "NODE_ENV",
+  "CI",
+  "HOME",
+  "PATH",
+  "PWD",
+  "USER",
+  "USERNAME",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "HOSTNAME",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "PROGRAMFILES",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "EDITOR",
+  "DEBUG",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "INIT_CWD",
+  "NODE_OPTIONS",
+  "PYTHONPATH",
+  "VIRTUAL_ENV",
+  "GOPATH",
+  "GOOS",
+  "GOARCH",
+  "JAVA_HOME",
+  "npm_lifecycle_event",
+  "npm_package_version",
+  // Vite, Astro, SvelteKit built-ins on import.meta.env.
+  "MODE",
+  "DEV",
+  "PROD",
+  "SSR",
+  "BASE_URL",
+  "SITE",
+  "ASSETS_PREFIX"
+]);
+var PROVIDED_PREFIX = /^(GITHUB_|RUNNER_|ACTIONS_|GITLAB_|CI_|CIRCLE|TRAVIS|BUILDKITE|VERCEL|NETLIFY|CF_PAGES|RENDER_|RAILWAY_|HEROKU_|AWS_LAMBDA_|K_SERVICE|npm_(config|package)_)/;
+function isProvidedEnv(name) {
+  return PROVIDED.has(name) || PROVIDED_PREFIX.test(name);
 }
 
 // ../core/src/rules/deploy.ts
@@ -8899,13 +11422,13 @@ var CI = [
   /^cloudbuild\.ya?ml$/
 ];
 var LOCKFILES2 = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
-var TEST_FILE = /(^|\/)(__tests__|tests?|spec|e2e)\/|\.(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py)$|Tests?\.(java|kt|cs|swift)$/;
+var TEST_FILE2 = /(^|\/)(__tests__|tests?|spec|e2e)\/|\.(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.(go|py)$|Tests?\.(java|kt|cs|swift)$/;
 var NPM_PLACEHOLDER = /no test specified/i;
 function isDockerfilePath(path) {
   return /(^|\/)(Dockerfile|Containerfile)(\.[^/]+)?$|\.(Dockerfile|dockerfile)$/.test(path);
 }
 var PROJECT_LOCATION = { path: ".", line: 0, column: 0 };
-var dirOf2 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/") + 1) : "";
+var dirOf4 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/") + 1) : "";
 function checkDeploy(docs, index2) {
   const files = [...index2.files].filter((p) => !/(^|\/)node_modules\//.test(p));
   const hasCode = files.some((p) => isCodePath(p) || /(^|\/)(package\.json|pyproject\.toml|go\.mod|Cargo\.toml|requirements\.txt|pom\.xml|build\.gradle(\.kts)?|Gemfile|composer\.json)$/.test(p));
@@ -8913,8 +11436,8 @@ function checkDeploy(docs, index2) {
   const missingReason = index2.listComplete ? "ops.reason.noCode" : "ops.reason.listIncomplete";
   let checks = 0;
   let passed = 0;
-  const found = { "OPS-001": [], "OPS-002": [], "OPS-003": [] };
-  const applied = { "OPS-001": 0, "OPS-002": 0, "OPS-003": 0 };
+  const found = { "OPS-001": [], "OPS-002": [], "OPS-003": [], "OPS-004": [], "OPS-005": [] };
+  const applied = { "OPS-001": 0, "OPS-002": 0, "OPS-003": 0, "OPS-004": 0, "OPS-005": 0 };
   const check = (ruleId, ok, key, at, params = {}, evidence = "", severity2 = "medium") => {
     checks++;
     applied[ruleId]++;
@@ -8960,14 +11483,14 @@ function checkDeploy(docs, index2) {
       placeholder && line ? root.text.split("\n")[line - 1] : ""
     );
   }
-  if (project) check("OPS-002", files.some((p) => TEST_FILE.test(p)), "ops002.noTests", PROJECT_LOCATION);
+  if (project) check("OPS-002", files.some((p) => TEST_FILE2.test(p)), "ops002.noTests", PROJECT_LOCATION);
   const dockerfiles = docs.filter((d) => isDockerfilePath(d.path)).sort((a, b) => a.path < b.path ? -1 : 1);
   for (const d of dockerfiles) {
-    const lines = d.text.split(/\r?\n/);
+    const lines2 = d.text.split(/\r?\n/);
     const stages = /* @__PURE__ */ new Set();
     let unpinned = 0;
     let lastUser = null;
-    lines.forEach((raw, i) => {
+    lines2.forEach((raw, i) => {
       const l = raw.trim();
       const from = /^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(l);
       if (from) {
@@ -8990,9 +11513,53 @@ function checkDeploy(docs, index2) {
     if (!unpinned) check("OPS-003", true, "ops003.unpinned", { path: d.path, line: 1, column: 1 });
     const u = lastUser;
     const root2 = !u || /^(root|0)(:|$)/.test(u.value);
-    check("OPS-003", !root2, "ops003.root", { path: d.path, line: u?.line ?? 1, column: 1 }, {}, u ? lines[u.line - 1] : "");
-    if (index2.listComplete || index2.files.has(`${dirOf2(d.path)}.dockerignore`))
-      check("OPS-003", index2.files.has(`${dirOf2(d.path)}.dockerignore`) || index2.files.has(".dockerignore"), "ops003.noIgnore", { path: d.path, line: 1, column: 1 }, { path: d.path }, "", "low");
+    check("OPS-003", !root2, "ops003.root", { path: d.path, line: u?.line ?? 1, column: 1 }, {}, u ? lines2[u.line - 1] : "");
+    if (index2.listComplete || index2.files.has(`${dirOf4(d.path)}.dockerignore`))
+      check("OPS-003", index2.files.has(`${dirOf4(d.path)}.dockerignore`) || index2.files.has(".dockerignore"), "ops003.noIgnore", { path: d.path, line: 1, column: 1 }, { path: d.path }, "", "low");
+  }
+  const envDocs = docs.filter((d) => isEnvFilePath(d.path) && !/(^|\/)node_modules\//.test(d.path));
+  const examplesIn = /* @__PURE__ */ new Map();
+  for (const d of envDocs) if (isEnvExamplePath(d.path)) examplesIn.set(dirOf4(d.path), [...examplesIn.get(dirOf4(d.path)) ?? [], d.path].sort());
+  if (examplesIn.size) {
+    const keysIn = /* @__PURE__ */ new Map();
+    for (const d of envDocs) {
+      const k = keysIn.get(dirOf4(d.path)) ?? /* @__PURE__ */ new Set();
+      for (const key of envFileKeys(d.text)) k.add(key);
+      keysIn.set(dirOf4(d.path), k);
+    }
+    const ancestors = (path) => {
+      const out = [];
+      for (let d = dirOf4(path); ; d = dirOf4(d.slice(0, -1))) {
+        out.push(d);
+        if (!d) break;
+      }
+      return out;
+    };
+    const seen = /* @__PURE__ */ new Set();
+    const code2 = docs.filter((d) => isEnvCodePath(d.path) && !TEST_FILE2.test(d.path)).sort((a, b) => a.path < b.path ? -1 : 1);
+    for (const d of code2) {
+      const chain = ancestors(d.path);
+      const scope = chain.find((dir) => examplesIn.has(dir));
+      if (scope === void 0) continue;
+      const example = examplesIn.get(scope)[0];
+      for (const use of envUses(d)) {
+        if (isProvidedEnv(use.name)) continue;
+        const listed = chain.some((dir) => keysIn.get(dir)?.has(use.name));
+        const key = `${example}:${use.name}:${listed}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        check("OPS-004", listed, "ops004.undocumented", { path: use.path, line: use.line, column: use.column }, { name: use.name, example }, use.text, "low");
+      }
+    }
+  }
+  const notebooks = docs.filter((d) => /\.ipynb$/i.test(d.path) && !/(^|\/)node_modules\//.test(d.path) && !isNotebookCheckpoint(d.path)).sort((a, b) => a.path < b.path ? -1 : 1);
+  for (const d of notebooks) {
+    const run = notebookRun(d.text);
+    if (!run || run.codeCells === 0) continue;
+    const o = run.outOfOrder;
+    check("OPS-005", !o, "ops005.outOfOrder", { path: d.path, line: o?.line ?? 1, column: 1 }, o ? { cell: o.cell, count: o.count, previous: o.previous } : {}, "", "low");
+    const e = run.error;
+    check("OPS-005", !e, "ops005.errorOutput", { path: d.path, line: e?.line ?? 1, column: 1 }, e ? { cell: e.cell, ename: e.ename } : {}, e?.ename ?? "", "low");
   }
   const result = (ruleId, scopeKey, noneReason) => {
     const n = applied[ruleId];
@@ -9013,100 +11580,21 @@ function checkDeploy(docs, index2) {
     rules: [
       result("OPS-001", "ops001.scope", missingReason),
       result("OPS-002", "ops002.scope", missingReason),
-      result("OPS-003", "ops003.scope", "ops.reason.noDocker")
+      result("OPS-003", "ops003.scope", "ops.reason.noDocker"),
+      result("OPS-004", "ops004.scope", "ops.reason.noEnvExample"),
+      result("OPS-005", "ops005.scope", "ops.reason.noNotebook")
     ]
   };
 }
 
 // ../core/src/rules/dependencies.ts
-var isLock = (p) => /(^|\/)package-lock\.json$|(^|\/)npm-shrinkwrap\.json$/.test(p);
-var isReq = (p) => /(^|\/)requirements[^/]*\.txt$/.test(p);
-var isPnpmLock = (p) => /(^|\/)pnpm-lock\.yaml$/.test(p);
-function fromPnpmLock(doc, out) {
-  let inPackages = false;
-  const seen = /* @__PURE__ */ new Set();
-  doc.text.split(/\r?\n/).forEach((raw, i) => {
-    if (/^\S/.test(raw)) {
-      inPackages = /^packages:\s*$/.test(raw);
-      return;
-    }
-    if (!inPackages) return;
-    const m = /^ {2}'?\/?((?:@[^/@'\s]+\/)?[^/@'\s(]+)[@/]([^/'\s(:]+)(?:\([^']*\))*'?:\s*$/.exec(raw);
-    if (!m) return;
-    const name = m[1];
-    const version = m[2];
-    if (/^(link:|file:|git\+|github:|https?:)/.test(version)) {
-      out.excluded.push({ source: doc.path, line: i + 1, name, reason: "local" });
-      return;
-    }
-    const key = `${name}@${version}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.packages.push({ ecosystem: "npm", name, version, source: doc.path, scoped: name.startsWith("@") });
-  });
-}
-function fromPackageLock(doc, out) {
-  let json;
-  try {
-    json = JSON.parse(doc.text);
-  } catch {
-    return;
-  }
-  const add = (name, version, resolved, link) => {
-    if (!name) return;
-    if (link || !version || /^(file:|link:|git\+|github:|https?:)/.test(version) || resolved && /^(file:|git\+)/.test(resolved)) {
-      out.excluded.push({ source: doc.path, line: 1, name, reason: "local" });
-      return;
-    }
-    out.packages.push({ ecosystem: "npm", name, version, source: doc.path, scoped: name.startsWith("@") });
-  };
-  if (json.packages) {
-    for (const [key, v] of Object.entries(json.packages)) {
-      if (key === "") continue;
-      const name = key.slice(key.lastIndexOf("node_modules/") + "node_modules/".length);
-      add(name, v.version, v.resolved, v.link);
-    }
-  } else if (json.dependencies) {
-    const walk2 = (deps) => {
-      for (const [name, v] of Object.entries(deps)) {
-        const d = v;
-        add(name, d.version);
-        if (d.dependencies) walk2(d.dependencies);
-      }
-    };
-    walk2(json.dependencies);
-  }
-}
-function fromRequirements(doc, out) {
-  doc.text.split(/\r?\n/).forEach((raw, i) => {
-    const line = raw.replace(/\s+#.*$/, "").trim();
-    if (!line || line.startsWith("#") || line.startsWith("-")) return;
-    if (/^(git\+|https?:|file:|\.|\/)/.test(line) || line.includes(" @ ")) {
-      out.excluded.push({ source: doc.path, line: i + 1, name: line.split(/[\s@=<>!~;[]/)[0] || line, reason: line.includes("://") ? "url" : "local" });
-      return;
-    }
-    const pinned = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([A-Za-z0-9._+!-]+)\s*(;.*)?$/.exec(line);
-    if (pinned) {
-      out.packages.push({ ecosystem: "PyPI", name: pinned[1].toLowerCase().replace(/_/g, "-"), version: pinned[2], source: doc.path, scoped: false });
-      return;
-    }
-    const name = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(line)?.[1] ?? line;
-    out.excluded.push({ source: doc.path, line: i + 1, name, reason: /[<>~!=]/.test(line) ? "range" : "no-version" });
-  });
-}
 function extractDependencies(docs) {
   const out = { packages: [], excluded: [], lockfiles: [] };
   for (const doc of [...docs].sort((a, b) => a.path < b.path ? -1 : 1)) {
-    if (isLock(doc.path)) {
-      out.lockfiles.push(doc.path);
-      fromPackageLock(doc, out);
-    } else if (isPnpmLock(doc.path)) {
-      out.lockfiles.push(doc.path);
-      fromPnpmLock(doc, out);
-    } else if (isReq(doc.path)) {
-      out.lockfiles.push(doc.path);
-      fromRequirements(doc, out);
-    }
+    const parser = LOCK_PARSERS.find((p) => p.file.test(doc.path));
+    if (!parser) continue;
+    out.lockfiles.push(doc.path);
+    parser.parse(doc, out);
   }
   const seen = /* @__PURE__ */ new Set();
   out.packages = out.packages.filter((p) => {
@@ -9160,13 +11648,13 @@ var MD001 = "MD-001";
 function checkHeadings(docs, eligible, extraPartial) {
   const findings = [];
   for (const doc of [...docs].sort(byPath)) {
-    const lines = splitLines(doc.text);
+    const lines2 = splitLines(doc.text);
     let previous2 = 0;
     walk(parseTree(doc.text), (node2) => {
       if (node2.type !== "heading" || !node2.position) return;
       const line = node2.position.start.line;
       const location = { path: doc.path, line, column: node2.position.start.column };
-      const evidence = truncate(maskSecrets((lines[line - 1] ?? "").trim()));
+      const evidence = truncate(maskSecrets((lines2[line - 1] ?? "").trim()));
       const verification = { messageKey: "md001.verify", params: { path: doc.path, line } };
       if (plainText(node2).trim() === "") {
         findings.push({
@@ -9220,9 +11708,9 @@ function isProtectedInstruction(text3) {
   return PROTECTED_RE.test(text3);
 }
 var NOT_PROJECT_DOCS = /(^|\/)(fixtures?|__fixtures__|testdata|test-data|examples?|samples?|vendor|third[_-]party)\//i;
-var dirOf3 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
+var dirOf5 = (p) => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
 var nameOf = (p) => p.slice(p.lastIndexOf("/") + 1);
-var nested = (a, b) => nameOf(a) === nameOf(b) && dirOf3(a) !== dirOf3(b) && (dirOf3(a) === "" || `${dirOf3(b)}/`.startsWith(`${dirOf3(a)}/`));
+var nested = (a, b) => nameOf(a) === nameOf(b) && dirOf5(a) !== dirOf5(b) && (dirOf5(a) === "" || `${dirOf5(b)}/`.startsWith(`${dirOf5(a)}/`));
 function checkDuplicates(docs, eligible, extraPartial, minChars = MD002_MIN_CHARS, context) {
   const inContext = (path) => !context || context.has(path);
   const groups = /* @__PURE__ */ new Map();
@@ -9373,7 +11861,7 @@ function collectAgentDocs(input) {
   const byPath2 = new Map(input.docs.map((d) => [d.path, d]));
   const result = /* @__PURE__ */ new Map();
   const queue = [];
-  const add = (path, platforms) => {
+  const add2 = (path, platforms) => {
     const existing = result.get(path);
     if (existing) {
       for (const p of platforms) if (!existing.platforms.includes(p)) existing.platforms.push(p);
@@ -9411,11 +11899,11 @@ function collectAgentDocs(input) {
       const dir = path.replace(/(^|\/)AGENTS\.md$/, "");
       if (chainDirs(dir).some((d) => claudeDirs.has(d))) platforms = platforms.filter((p) => p !== "claude");
     }
-    if (platforms.length > 0) add(path, platforms);
+    if (platforms.length > 0) add2(path, platforms);
   }
   while (queue.length > 0) {
     const doc = result.get(queue.shift());
-    for (const imp of doc.imports) if (imp.status === "ok" && imp.resolved) add(imp.resolved, []);
+    for (const imp of doc.imports) if (imp.status === "ok" && imp.resolved) add2(imp.resolved, []);
   }
   return [...result.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
@@ -9426,7 +11914,7 @@ function chainDirs(workdir) {
   for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("/"));
   return out;
 }
-var join2 = (dir, name) => dir === "" ? name : `${dir}/${name}`;
+var join4 = (dir, name) => dir === "" ? name : `${dir}/${name}`;
 function activeContext(platform, workdir, docs) {
   const profile = PROFILES[platform];
   const byPath2 = new Map(docs.map((d) => [d.path, d]));
@@ -9452,7 +11940,7 @@ function activeContext(platform, workdir, docs) {
     if (!notes.includes(key)) notes.push(key);
   };
   const under = (dir, rel, ext, nested2 = false) => {
-    const prefix = join2(dir, rel);
+    const prefix = join4(dir, rel);
     return docs.filter((d) => {
       if (!d.path.startsWith(prefix) || !d.platforms.includes(platform)) return false;
       const rest = d.path.slice(prefix.length);
@@ -9478,29 +11966,29 @@ function activeContext(platform, workdir, docs) {
     }
   };
   const claudeFiles = ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
-  const claudeUsesAgents = platform === "claude" && !chainDirs(workdir).some((dir) => claudeFiles.some((n) => byPath2.has(join2(dir, n)))) && chainDirs(workdir).some((dir) => ["AGENTS.md", ".claude/AGENTS.md"].some((n) => byPath2.has(join2(dir, n))));
+  const claudeUsesAgents = platform === "claude" && !chainDirs(workdir).some((dir) => claudeFiles.some((n) => byPath2.has(join4(dir, n)))) && chainDirs(workdir).some((dir) => ["AGENTS.md", ".claude/AGENTS.md"].some((n) => byPath2.has(join4(dir, n))));
   if (claudeUsesAgents) notes.push("ai.note.claudeAgentsFallback");
   for (const dir of chainDirs(workdir)) {
     if (platform === "codex") {
-      const pick = [join2(dir, "AGENTS.override.md"), join2(dir, "AGENTS.md")].map((p) => byPath2.get(p)).find((d) => d && d.platforms.includes("codex") && d.empty !== true);
+      const pick = [join4(dir, "AGENTS.override.md"), join4(dir, "AGENTS.md")].map((p) => byPath2.get(p)).find((d) => d && d.platforms.includes("codex") && d.empty !== true);
       if (pick) push2(pick, "hierarchy", null, 0);
     } else if (platform === "claude") {
       const names = claudeUsesAgents ? ["AGENTS.md", ".claude/AGENTS.md"] : ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"];
       for (const name of names) {
-        const d = byPath2.get(join2(dir, name));
+        const d = byPath2.get(join4(dir, name));
         if (d && d.platforms.includes("claude") && push2(d, "hierarchy", null, 0)) followImports(d, 0);
       }
-      const rulesPrefix = join2(dir, ".claude/rules/");
+      const rulesPrefix = join4(dir, ".claude/rules/");
       for (const d of docs) {
         if (!d.path.startsWith(rulesPrefix) || !d.platforms.includes("claude")) continue;
         if (d.conditional) later(d, "path", d.frontMatter?.paths ?? null);
         else if (push2(d, "rule", null, 0)) followImports(d, 0);
       }
     } else if (platform === "gemini") {
-      const d = byPath2.get(join2(dir, "GEMINI.md"));
+      const d = byPath2.get(join4(dir, "GEMINI.md"));
       if (d && d.platforms.includes("gemini") && push2(d, "hierarchy", null, 0)) followImports(d, 0);
     } else if (platform === "cursor") {
-      hier(join2(dir, "AGENTS.md"));
+      hier(join4(dir, "AGENTS.md"));
       for (const d of under(dir, ".cursor/rules/", /\.mdc$/, true)) {
         const fm = d.frontMatter ?? {};
         if (fm.alwaysApply === "true") push2(d, "rule", null, 0);
@@ -9509,10 +11997,10 @@ function activeContext(platform, workdir, docs) {
         else later(d, "manual", null);
       }
     } else if (platform === "grok") {
-      for (const name of ["AGENTS.md", "Agents.md", "AGENT.md", "CLAUDE.md", "Claude.md", "CLAUDE.local.md"]) hier(join2(dir, name));
+      for (const name of ["AGENTS.md", "Agents.md", "AGENT.md", "CLAUDE.md", "Claude.md", "CLAUDE.local.md"]) hier(join4(dir, name));
       for (const rel of [".grok/rules/", ".claude/rules/", ".cursor/rules/"]) for (const d of under(dir, rel, /\.md$/)) push2(d, "rule", null, 0);
     } else if (platform === "antigravity") {
-      for (const name of ["AGENTS.md", "GEMINI.md", ".agents/AGENTS.md", ".agents/GEMINI.md"]) hier(join2(dir, name));
+      for (const name of ["AGENTS.md", "GEMINI.md", ".agents/AGENTS.md", ".agents/GEMINI.md"]) hier(join4(dir, name));
       for (const rel of [".agents/rules/", ".agent/rules/"]) {
         for (const d of under(dir, rel, /\.md$/)) {
           const fm = d.frontMatter ?? {};
@@ -9527,8 +12015,8 @@ function activeContext(platform, workdir, docs) {
   }
   if (platform === "copilot") {
     hier(".github/copilot-instructions.md");
-    const nearest = [...chainDirs(workdir)].reverse().find((dir) => byPath2.get(join2(dir, "AGENTS.md"))?.platforms.includes("copilot"));
-    if (nearest !== void 0) hier(join2(nearest, "AGENTS.md"));
+    const nearest = [...chainDirs(workdir)].reverse().find((dir) => byPath2.get(join4(dir, "AGENTS.md"))?.platforms.includes("copilot"));
+    if (nearest !== void 0) hier(join4(nearest, "AGENTS.md"));
     hier("CLAUDE.md");
     hier("GEMINI.md");
     for (const d of under("", ".github/instructions/", /\.instructions\.md$/, true)) {
@@ -9796,12 +12284,12 @@ function duplicatePreviews(docs, findings, instructionPaths) {
   const linesAt = (path) => {
     const text3 = byPath2.get(path);
     if (text3 === void 0) return void 0;
-    let lines = linesByPath.get(path);
-    if (!lines) {
-      lines = text3.split(/\r\n|\r|\n/);
-      linesByPath.set(path, lines);
+    let lines2 = linesByPath.get(path);
+    if (!lines2) {
+      lines2 = text3.split(/\r\n|\r|\n/);
+      linesByPath.set(path, lines2);
     }
-    return lines;
+    return lines2;
   };
   const previews = [];
   for (const finding of findings) {
@@ -9814,10 +12302,10 @@ function duplicatePreviews(docs, findings, instructionPaths) {
     if (!sentence || !new RegExp("^\\p{L}", "u").test(sentence) || /[@`[\]<>*_\\]/u.test(sentence)) continue;
     if (keepLines[first.line - 2]?.trim() || keepLines[first.line]?.trim()) continue;
     for (const omit of locations.slice(1)) {
-      const lines = linesAt(omit.path);
+      const lines2 = linesAt(omit.path);
       const at = omit.line - 1;
-      if (omit.column !== 1 || lines[at] !== sentence || lines[at - 1]?.trim() || lines[at + 1]?.trim()) continue;
-      const edited = [...lines.slice(0, at), ...lines.slice(at + 1)].join("\n");
+      if (omit.column !== 1 || lines2[at] !== sentence || lines2[at - 1]?.trim() || lines2[at + 1]?.trim()) continue;
+      const edited = [...lines2.slice(0, at), ...lines2.slice(at + 1)].join("\n");
       if (!edited.trim()) continue;
       previews.push({ findingId: finding.id, keep: first, omit, editedDocTokens: estimateTokens(edited) });
       if (previews.length === 8) return previews;
@@ -9872,11 +12360,13 @@ async function scanOnce(adapter, ctx) {
   progress("listing", 0);
   check();
   const reasons = [...adapter.listingReasons];
-  const priority = (path) => instructionPlatforms(path).length > 0 ? 0 : isMarkdownPath(path) ? 1 : /\.(json|jsonc|ya?ml|toml|ini|env|lock)$|(^|\/)(\.gitignore|\.env[^/]*|dockerfile|\.npmrc)$/i.test(path) ? 2 : 3;
+  const priority = (path) => instructionPlatforms(path).length > 0 ? 0 : isMarkdownPath(path) ? 1 : isManifestPath(path) || /\.(json|jsonc|ya?ml|toml|ini|env|lock)$|(^|\/)(\.gitignore|\.env[^/]*|dockerfile|\.npmrc)$/i.test(path) ? 2 : 3;
   const candidates = adapter.files.filter((f) => !f.excluded && isTextPath(f.path)).sort((a, b) => priority(a.path) - priority(b.path) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const mdCandidates = candidates.filter((f) => isMarkdownPath(f.path));
   const docs = [];
   let readFailures = 0;
+  let mdFailures = 0;
+  let undecodable = 0;
   let readBudgetHit = false;
   let requestBudgetHit = false;
   let textLimitHit = false;
@@ -9905,8 +12395,12 @@ async function scanOnce(adapter, ctx) {
       break;
     } else if (r.reason === "cancelled") {
       throw new ScanCancelledError();
+    } else if ((r.reason === "binary-content" || r.reason === "not-utf8") && !isLegacyTextPath(f.path)) {
+      bump("binary");
+      undecodable++;
     } else {
       readFailures++;
+      if (isMarkdownPath(f.path)) mdFailures++;
     }
     progress("reading", docs.length);
   }
@@ -9921,7 +12415,7 @@ async function scanOnce(adapter, ctx) {
   const mdDocs = docs.filter((d) => isMarkdownPath(d.path));
   const stoppedEarly = readBudgetHit || requestBudgetHit || textLimitHit || timeLimitHit;
   const listed = new Set(adapter.files.filter((f) => f.excluded !== "unsafe-path").map((f) => f.path));
-  const mdPartial = stoppedEarly || readFailures > 0;
+  const mdPartial = stoppedEarly && mdDocs.length < eligibleMd || mdFailures > 0;
   const md001 = checkHeadings(mdDocs, eligibleMd, mdPartial);
   const md003 = checkRelativeLinks(mdDocs, { files: listed, directories: adapter.directories, listComplete: adapter.listComplete }, eligibleMd, mdPartial);
   const agentDocs = docs.filter((d) => isMarkdownPath(d.path) || /(^|\/)\.cursor\/rules\/.+\.mdc$/.test(d.path));
@@ -9936,6 +12430,13 @@ async function scanOnce(adapter, ctx) {
     instruction: contextPaths,
     ignored: gitignoreMatcher(docs.find((d) => d.path === ".gitignore")?.text ?? null)
   });
+  const apiPaths = checkApiPaths({
+    docs: agentDocs.filter((d) => contextPaths.has(d.path) || /(^|\/)readme\.md$/i.test(d.path)),
+    allDocs: docs,
+    files: listed,
+    readable: candidates.map((f) => f.path),
+    listComplete: adapter.listComplete
+  });
   if (ctx.onInstructionTexts) {
     let budget = OTHER_DOCS_BUDGET;
     const others = mdDocs.filter((d) => !contextPaths.has(d.path) && (budget -= d.text.length) >= 0);
@@ -9946,7 +12447,11 @@ async function scanOnce(adapter, ctx) {
   const dup = checkDuplicateCode(docs);
   const arc = checkArchitecture(docs, { files: listed, listComplete: adapter.listComplete, ignoredDirectories: adapter.ignoredDirectories ?? [] });
   const ops = checkDeploy(docs, { files: listed, listComplete: adapter.listComplete });
-  const sec001 = checkSecrets(docs, candidates.length, mdPartial);
+  const sec001 = checkSecrets(docs, candidates.length - undecodable, stoppedEarly || readFailures > 0);
+  const stack = detectStack(
+    adapter.files.filter((f) => !f.excluded || f.excluded === "binary" || f.excluded === "text-too-large").map((f) => f.path),
+    docs
+  );
   const sec002 = checkSensitiveFiles([...listed], docs.find((d) => d.path === ".gitignore")?.text ?? null, adapter.kind === "github", new Map(docs.map((d) => [d.path, d.text])));
   agents.metrics.duplicatePreviews = duplicatePreviews(mdDocs, md002.findings, new Set(agents.metrics.docs.map((doc) => doc.path)));
   const partial = !adapter.listComplete || reasons.length > 0;
@@ -9959,7 +12464,8 @@ async function scanOnce(adapter, ctx) {
     readFailures,
     bytesRead: adapter.bytesRead(),
     partial,
-    reasons
+    reasons,
+    ...adapter.ignoredDirectories?.length ? { ignoredDirectories: [...adapter.ignoredDirectories].sort() } : {}
   };
   const inv001 = {
     ruleId: "INV-001",
@@ -9983,8 +12489,8 @@ async function scanOnce(adapter, ctx) {
     input: { kind: adapter.kind, wrapperRoot: adapter.wrapperRoot, github: adapter.github, fingerprint },
     options: { profile: ctx.profile },
     coverage,
-    rules: [inv001, md001, md002, md003, ...agents.rules, sec001, sec002, ...checkMcp(docs), ...checkDependencies(deps), checkSkills(mdDocs), checkConflicts(mdDocs), docConsistency, dup.rule, ...arc.rules, ...ops.rules],
-    metrics: { tokens: agents.metrics, dependencies: deps, duplicates: dup.metrics, architecture: arc.metrics, deploy: ops.metrics }
+    rules: [inv001, md001, md002, md003, ...agents.rules, sec001, sec002, ...checkMcp(docs), ...checkDependencies(deps), checkSkills(mdDocs), checkConflicts(mdDocs), docConsistency, apiPaths, dup.rule, ...arc.rules, ...ops.rules],
+    metrics: { tokens: agents.metrics, stack, dependencies: deps, duplicates: dup.metrics, architecture: arc.metrics, deploy: ops.metrics }
   };
 }
 
@@ -10458,6 +12964,8 @@ var enT = {
   "rule.OPS-001": "CI and reproducible installs",
   "rule.OPS-002": "Tests",
   "rule.OPS-003": "Dockerfile settings",
+  "rule.OPS-004": "Environment variables in the example env file",
+  "rule.OPS-005": "Notebook run order and saved errors",
   "report.project": "Whole project",
   "ops001.scope": "Looks for CI configuration (GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins, Bitbucket, Travis, Buildkite, Cloud Build) and a lockfile next to the root package.json.",
   "ops001.noCi": "No CI configuration was found.",
@@ -10480,16 +12988,26 @@ var enT = {
   "ops003.addUrl.fix": "Download in a RUN step with curl or wget and verify a checksum; use COPY for local files.",
   "ops003.noIgnore": "There is no .dockerignore for {path}.",
   "ops003.noIgnore.fix": "Add a .dockerignore that leaves out .git, node_modules, .env and build output, so they are not sent into the image.",
+  "ops004.scope": "Where an example env file (.env.example, .env.sample, ...) exists, checks that each environment variable the code reads by a literal name (process.env, import.meta.env, os.getenv, os.Getenv, ENV, getenv, env::var, System.getenv, Environment.GetEnvironmentVariable) is listed in it or in an env file of the same or a higher folder. Test files, names read through a variable, and names set by the runtime, CI or hosting platform are not checked.",
+  "ops004.undocumented": "The code reads {name}, but {example} does not list it.",
+  "ops004.undocumented.fix": "Add {name}= to {example} with a placeholder value and a short comment, so a new setup knows to set it.",
   "ops.verify": "Run the same check again and confirm this item no longer appears.",
   "ops.reason.listIncomplete": "The file list is incomplete, so missing files could not be confirmed.",
   "ops.reason.noDocker": "No Dockerfile was found.",
+  "ops.reason.noEnvExample": "No example env file (.env.example and similar) was found.",
+  "ops005.scope": "Reads each Jupyter notebook (.ipynb) as saved: the execution count of each code cell and its outputs. Checks that the code cells were run in order (counts never go back; skipped numbers from re-running a cell are fine) and that no error output was saved. Nothing is run; cleared notebooks pass. Errors in cells tagged raises-exception are expected. Autosave copies in .ipynb_checkpoints are not checked.",
+  "ops005.outOfOrder": "The notebook was not run top to bottom: cell {cell} ran as [{count}] after a cell above it had run as [{previous}].",
+  "ops005.outOfOrder.fix": "Restart the kernel and run all cells, then save, so the stored results come from running the notebook in order. If it fails, the notebook depends on cells run out of order.",
+  "ops005.errorOutput": "The notebook was saved with an error output in cell {cell} ({ename}).",
+  "ops005.errorOutput.fix": "Fix the cell and run the notebook again from the top, or clear the outputs before committing (for example with nbstripout) if the error is expected.",
+  "ops.reason.noNotebook": "No Jupyter notebook (.ipynb) with code cells was found.",
   "ops.reason.noCode": "No source code or package manifest was found, so CI and test checks do not apply.",
   "rule.ARC-001": "Import cycles",
   "rule.ARC-002": "Broken relative imports",
-  "arc001.scope": "Reads static imports (import/export from, side-effect import, require) in JS/TS/Vue/Svelte files. Type-only and dynamic imports are ignored; package names and path aliases are not resolved.",
+  "arc001.scope": "Reads static imports (import/export from, side-effect import, require) in JS/TS/Vue/Svelte/Astro files (in Astro, the frontmatter and the <script> tags Astro bundles). Type-only imports, dynamic imports and imports with a query (?raw, ?url) are not load-order edges. Path aliases from tsconfig/jsconfig (paths, baseUrl) and imports of the repository's own workspace packages (pnpm-workspace.yaml, package.json workspaces) are resolved; other package names and aliases set only in a bundler config are not.",
   "arc001.cycle": "{count} files import each other in a loop: {cycle}",
   "arc001.fix": "Move the shared part into a separate module that the {count} files import, or turn one import around, so the loop is broken.",
-  "arc002.scope": "Resolves relative imports (./, ../) against the project's file list, trying the usual extensions and index files.",
+  "arc002.scope": "Resolves relative imports (./, ../) and tsconfig/jsconfig path aliases against the project's file list, trying the usual extensions and index files. Type-only imports and import() with a literal path are checked too. Imports of workspace packages are not reported as broken.",
   "arc002.missing": 'Import "{spec}" does not match any file in the project.',
   "arc002.fix": 'Fix the path in "{spec}" or add the missing file. If the file is generated at build time, you can ignore this.',
   "arc002.unverified.partialListing": "The file list is incomplete, so this import could not be confirmed.",
@@ -10501,7 +13019,9 @@ var enT = {
   "arc.reason.capped": "Only the first 50 results are listed.",
   "arc.reason.listIncomplete": "The file list is incomplete, so some missing imports could not be confirmed.",
   "rule.DUP-001": "Duplicated code blocks",
-  "dup001.scope": "Compares source files (JS/TS, Python, Go, Rust, Java, Kotlin, C#, PHP, Ruby, Swift) line by line after trimming; blank lines, comments and bracket-only lines are skipped. A block is 6 or more meaningful lines. Imports, using directives, package and namespace lines and enum member lists are not compared; overlapping repeats are shown once.",
+  "dup001.scope": "Compares source files line by line after trimming (38 languages, see the support matrix: JS/TS, Python and the code cells of Jupyter notebooks, Java, Kotlin, C#, Go, Rust, PHP, Ruby, Swift, C/C++, Dart, Scala, SQL, shell scripts and more); blank lines, comments in each language's own syntax and bracket- or keyword-only lines are skipped. A block is 6 or more meaningful lines. Imports, using directives, package and namespace lines and enum member lists are not compared; overlapping repeats are shown once.",
+  "dup001.unverified.notebook.language": "This notebook's kernel or language is not Python, so its cells were not compared.",
+  "dup001.unverified.notebook.unreadable": "This file could not be read as a Jupyter notebook (not valid notebook JSON), so it was not compared.",
   "dup001.block": "{lines} meaningful lines (lines {range}) appear in {copies} places.",
   "dup001.blockOverlap": "{lines} meaningful lines (lines {range}) repeat in full or in part in {copies} places; overlapping repeats are shown once.",
   "dup001.fix": "Move the shared code into one function or module and call it from the {copies} places.",
@@ -10514,7 +13034,18 @@ var enT = {
   "agt002.scope": 'Compares instruction files for clearly worded package-manager (npm, pnpm, yarn, bun), indentation (spaces, tabs) and Node.js version rules, in English, Korean, Japanese and Chinese sentences. Negated mentions ("do not use npm") are not rules; a rule for one environment or folder is compared only with rules for the same one; a version inside a stated range agrees. Results are candidates for review.',
   "agt.verify": "Run the same check again and confirm {path}:{line} no longer appears.",
   "rule.DOC-001": "Docs vs project",
+  "rule.DOC-002": "API paths in docs vs routes",
   "doc001.scope": "Compares commands and paths in instruction files and README with the project: package manager vs lockfile, npm/pnpm/yarn scripts vs package.json, file paths in code spans vs the file list, Docker commands vs Dockerfile and compose files. Only clear-cut cases are reported; examples and conditional sentences are skipped.",
+  "doc002.scope": 'Compares API paths named in instruction files and README (code spans and blocks: "GET /api/x", curl to localhost) with the routes the code declares: file-based routes (Next.js, SvelteKit, Nuxt, Astro), Express/Fastify/Hono/Koa calls, FastAPI/Flask/Django, Spring, NestJS, Go routers and Laravel. A prefix added in another file is unknown, so a route declared in code may match the end of a path. Nothing is judged when a route is built from a variable or the routing is not read here.',
+  "doc002.missing": "The document names {method} {path}, but no route in the code matches it.",
+  "doc002.missing.fix": "Update the document to the current route, or check whether the route was removed or renamed.",
+  "doc002.method": "The document names {method} {path}, but the matching route accepts {methods}.",
+  "doc002.method.fix": "Correct the HTTP method in the document, or add the method to the route.",
+  "doc002.verify": "Run the same check again and confirm the item no longer appears.",
+  "doc002.reason.noClaims": "No API path was named in the instruction files or README.",
+  "doc002.reason.listIncomplete": "The file list is incomplete, so missing routes could not be confirmed.",
+  "doc002.reason.noRoutes": "No route the rule can read was found in the code.",
+  "doc002.reason.dynamic": "Some routes are built from variables or declared in a way this rule does not read, so missing routes could not be confirmed.",
   "doc001.reason.none": "No instruction files or README were found.",
   "doc001.pm": "The command uses {used}, but the project has only a {expected} lockfile ({lockfile}).",
   "doc001.pm.fix": "Write the command for {expected}, or remove {lockfile} if the project moved to {used}.",
@@ -10547,12 +13078,12 @@ var enT = {
   "agt002.fix": "Pick one {topic} rule, keep it in one shared file and remove the others.",
   "rule.DEP-001": "Pinned dependency versions",
   "rule.DEP-002": "Known vulnerabilities (OSV)",
-  "dep001.scope": "Reads exact versions from npm package-lock.json, pnpm-lock.yaml and Python requirements*.txt on your device. Ranges, local paths and URLs are listed as excluded.",
+  "dep001.scope": "Reads exact versions from lockfiles on your device: npm, pnpm, Yarn, Bun, Poetry, uv, PDM, Pipenv, Cargo, Composer, Bundler, NuGet, Dart Pub, Go (go.mod required versions), Gradle and Mix, plus Python requirements*.txt. Ranges, workspace members, local paths, git sources, URLs and packages from a private registry are listed as excluded.",
   "dep002.scope": "Looks up only the packages you select on OSV (osv.dev), sending ecosystem, name and exact version.",
   "dep001.unpinned": '"{name}" has no exact version, so it cannot be checked.',
   "dep001.unpinned.fix": 'Pin "{name}" with == to the version you use (or generate a lock file).',
   "dep.verify": "Run the same check again and confirm {path}:{line} no longer appears.",
-  "dep.reason.noLockfile": "No package-lock.json or requirements*.txt was found.",
+  "dep.reason.noLockfile": "No lockfile DEP-001 can read (or requirements*.txt) was found.",
   "dep002.reason.noConsent": "OSV lookup was not run. Select packages and agree to send them.",
   "dep002.reason.partial": "Some OSV results could not be read (offline, limits or more pages).",
   "dep002.vuln": "{name}@{version} ({ecosystem}) is affected by {advisory}. {summary}",
@@ -10624,6 +13155,8 @@ var koT = {
   "rule.OPS-001": "CI\uC640 \uC7AC\uD604 \uAC00\uB2A5\uD55C \uC124\uCE58",
   "rule.OPS-002": "\uD14C\uC2A4\uD2B8",
   "rule.OPS-003": "Dockerfile \uC124\uC815",
+  "rule.OPS-004": "\uC608\uC2DC env \uD30C\uC77C\uC758 \uD658\uACBD\uBCC0\uC218",
+  "rule.OPS-005": "\uB178\uD2B8\uBD81 \uC2E4\uD589 \uC21C\uC11C\uC640 \uC800\uC7A5\uB41C \uC624\uB958",
   "report.project": "\uD504\uB85C\uC81D\uD2B8 \uC804\uCCB4",
   "ops001.scope": "CI \uC124\uC815(GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkins, Bitbucket, Travis, Buildkite, Cloud Build)\uACFC \uB8E8\uD2B8 package.json \uC606\uC758 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uCC3E\uC2B5\uB2C8\uB2E4.",
   "ops001.noCi": "CI \uC124\uC815\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
@@ -10646,16 +13179,26 @@ var koT = {
   "ops003.addUrl.fix": "RUN \uB2E8\uACC4\uC5D0\uC11C curl\uC774\uB098 wget\uC73C\uB85C \uBC1B\uACE0 \uCCB4\uD06C\uC12C\uC744 \uD655\uC778\uD558\uC138\uC694. \uB85C\uCEEC \uD30C\uC77C\uC740 COPY\uB97C \uC4F0\uC138\uC694.",
   "ops003.noIgnore": "{path}\uC5D0 \uC4F8 .dockerignore\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
   "ops003.noIgnore.fix": ".git, node_modules, .env, \uBE4C\uB4DC \uACB0\uACFC\uBB3C\uC744 \uBE7C\uB294 .dockerignore\uB97C \uCD94\uAC00\uD574 \uC774\uBBF8\uC9C0\uC5D0 \uB4E4\uC5B4\uAC00\uC9C0 \uC54A\uAC8C \uD558\uC138\uC694.",
+  "ops004.scope": "\uC608\uC2DC env \uD30C\uC77C(.env.example, .env.sample \uB4F1)\uC774 \uC788\uC744 \uB54C, \uCF54\uB4DC\uAC00 \uC774\uB984\uC744 \uBB38\uC790\uC5F4\uB85C \uC801\uC5B4 \uC77D\uB294 \uD658\uACBD\uBCC0\uC218(process.env, import.meta.env, os.getenv, os.Getenv, ENV, getenv, env::var, System.getenv, Environment.GetEnvironmentVariable)\uAC00 \uADF8 \uD30C\uC77C\uC774\uB098 \uAC19\uC740 \uD3F4\uB354\xB7\uC0C1\uC704 \uD3F4\uB354\uC758 env \uD30C\uC77C\uC5D0 \uC788\uB294\uC9C0 \uD655\uC778\uD569\uB2C8\uB2E4. \uC2DC\uD5D8 \uD30C\uC77C, \uBCC0\uC218\uB85C \uC774\uB984\uC744 \uB118\uAE30\uB294 \uC77D\uAE30, \uC2E4\uD589 \uD658\uACBD\xB7CI\xB7\uD638\uC2A4\uD305\uC774 \uC815\uD558\uB294 \uC774\uB984\uC740 \uD655\uC778\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "ops004.undocumented": "{example}\uC5D0 \uC5C6\uB294 \uD658\uACBD\uBCC0\uC218\uB97C \uCF54\uB4DC\uAC00 \uC77D\uC2B5\uB2C8\uB2E4: {name}",
+  "ops004.undocumented.fix": "{example}\uC5D0 {name}=\uACFC \uC608\uC2DC \uAC12, \uC9E7\uC740 \uC124\uBA85\uC744 \uCD94\uAC00\uD574 \uC0C8\uB85C \uC124\uC815\uD558\uB294 \uC0AC\uB78C\uC774 \uC774 \uAC12\uC744 \uCC44\uC6B0\uAC8C \uD558\uC138\uC694.",
   "ops.verify": "\uAC19\uC740 \uAC80\uC0AC\uB97C \uB2E4\uC2DC \uC2E4\uD589\uD574 \uC774 \uD56D\uBAA9\uC774 \uB354 \uC774\uC0C1 \uB098\uC624\uC9C0 \uC54A\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694.",
   "ops.reason.listIncomplete": "\uD30C\uC77C \uBAA9\uB85D\uC774 \uC644\uC804\uD558\uC9C0 \uC54A\uC544 \uBE60\uC9C4 \uD30C\uC77C\uC740 \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "ops.reason.noDocker": "Dockerfile\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
+  "ops.reason.noEnvExample": "\uC608\uC2DC env \uD30C\uC77C(.env.example \uB4F1)\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
+  "ops005.scope": "\uC800\uC7A5\uB41C Jupyter \uB178\uD2B8\uBD81(.ipynb)\uC758 \uCF54\uB4DC \uC140\uB9C8\uB2E4 \uC2E4\uD589 \uBC88\uD638\uC640 \uCD9C\uB825\uC744 \uC77D\uC2B5\uB2C8\uB2E4. \uCF54\uB4DC \uC140\uC774 \uC21C\uC11C\uB300\uB85C \uC2E4\uD589\uB410\uB294\uC9C0(\uBC88\uD638\uAC00 \uB4A4\uB85C \uAC00\uC9C0 \uC54A\uC74C, \uC140\uC744 \uB2E4\uC2DC \uC2E4\uD589\uD574 \uAC74\uB108\uB6F4 \uBC88\uD638\uB294 \uAD1C\uCC2E\uC74C)\uC640 \uC624\uB958 \uCD9C\uB825\uC774 \uC800\uC7A5\uB418\uC9C0 \uC54A\uC558\uB294\uC9C0 \uD655\uC778\uD569\uB2C8\uB2E4. \uC544\uBB34\uAC83\uB3C4 \uC2E4\uD589\uD558\uC9C0 \uC54A\uACE0, \uCD9C\uB825\uC744 \uC9C0\uC6B4 \uB178\uD2B8\uBD81\uC740 \uD1B5\uACFC\uD569\uB2C8\uB2E4. raises-exception \uD0DC\uADF8\uAC00 \uBD99\uC740 \uC140\uC758 \uC624\uB958\uB294 \uC758\uB3C4\uB41C \uAC83\uC73C\uB85C \uBD05\uB2C8\uB2E4. .ipynb_checkpoints\uC758 \uC790\uB3D9 \uC800\uC7A5\uBCF8\uC740 \uD655\uC778\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "ops005.outOfOrder": "\uB178\uD2B8\uBD81\uC744 \uC704\uC5D0\uC11C\uBD80\uD130 \uCC28\uB840\uB85C \uC2E4\uD589\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4: \uC140 {cell}\uC774 [{count}]\uB85C \uC2E4\uD589\uB410\uB294\uB370, \uADF8 \uC704 \uC140\uC774 \uC774\uBBF8 [{previous}]\uB85C \uC2E4\uD589\uB410\uC2B5\uB2C8\uB2E4.",
+  "ops005.outOfOrder.fix": "\uCEE4\uB110\uC744 \uB2E4\uC2DC \uC2DC\uC791\uD558\uACE0 \uBAA8\uB4E0 \uC140\uC744 \uC2E4\uD589\uD55C \uB4A4 \uC800\uC7A5\uD574, \uC800\uC7A5\uB41C \uACB0\uACFC\uAC00 \uC21C\uC11C\uB300\uB85C \uC2E4\uD589\uD55C \uACB0\uACFC\uAC00 \uB418\uAC8C \uD558\uC138\uC694. \uC2E4\uD328\uD55C\uB2E4\uBA74 \uC21C\uC11C\uB97C \uBC14\uAFD4 \uC2E4\uD589\uD55C \uC140\uC5D0 \uAE30\uB300\uACE0 \uC788\uB294 \uAC83\uC785\uB2C8\uB2E4.",
+  "ops005.errorOutput": "\uC140 {cell}\uC5D0 \uC624\uB958 \uCD9C\uB825({ename})\uC774 \uC800\uC7A5\uB41C \uCC44\uB85C \uB178\uD2B8\uBD81\uC774 \uC800\uC7A5\uB410\uC2B5\uB2C8\uB2E4.",
+  "ops005.errorOutput.fix": "\uC140\uC744 \uACE0\uCE58\uACE0 \uB178\uD2B8\uBD81\uC744 \uCC98\uC74C\uBD80\uD130 \uB2E4\uC2DC \uC2E4\uD589\uD558\uC138\uC694. \uC624\uB958\uAC00 \uC758\uB3C4\uB41C \uAC83\uC774\uBA74 \uCEE4\uBC0B \uC804\uC5D0 \uCD9C\uB825\uC744 \uC9C0\uC6B0\uC138\uC694(\uC608: nbstripout).",
+  "ops.reason.noNotebook": "\uCF54\uB4DC \uC140\uC774 \uC788\uB294 Jupyter \uB178\uD2B8\uBD81(.ipynb)\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "ops.reason.noCode": "\uC18C\uC2A4 \uCF54\uB4DC\uB098 \uD328\uD0A4\uC9C0 \uB9E4\uB2C8\uD398\uC2A4\uD2B8\uAC00 \uC5C6\uC5B4 CI\xB7\uD14C\uC2A4\uD2B8 \uC810\uAC80\uC740 \uD574\uB2F9\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
   "rule.ARC-001": "\uC21C\uD658 \uCC38\uC870",
   "rule.ARC-002": "\uAE68\uC9C4 \uC0C1\uB300 \uACBD\uB85C import",
-  "arc001.scope": "JS/TS/Vue/Svelte \uD30C\uC77C\uC758 \uC815\uC801 import(import\xB7export from, \uBD80\uC218 \uD6A8\uACFC import, require)\uB97C \uC77D\uC2B5\uB2C8\uB2E4. \uD0C0\uC785 \uC804\uC6A9 import\uC640 \uB3D9\uC801 import\uB294 \uC81C\uC678\uD558\uACE0, \uD328\uD0A4\uC9C0 \uC774\uB984\uACFC \uACBD\uB85C \uBCC4\uCE6D\uC740 \uD574\uC11D\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
+  "arc001.scope": "JS/TS/Vue/Svelte/Astro \uD30C\uC77C(Astro\uB294 frontmatter\uC640 Astro\uAC00 \uBC88\uB4E4\uD558\uB294 <script>)\uC758 \uC815\uC801 import(import\xB7export from, \uBD80\uC218 \uD6A8\uACFC import, require)\uB97C \uC77D\uC2B5\uB2C8\uB2E4. \uD0C0\uC785 \uC804\uC6A9 import, \uB3D9\uC801 import, \uCFFC\uB9AC\uAC00 \uBD99\uC740 import(?raw, ?url)\uB294 \uBD88\uB7EC\uC624\uB294 \uC21C\uC11C\uC5D0 \uB123\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. tsconfig/jsconfig\uC758 \uACBD\uB85C \uBCC4\uCE6D(paths, baseUrl)\uACFC \uC800\uC7A5\uC18C \uC548 \uC6CC\uD06C\uC2A4\uD398\uC774\uC2A4 \uD328\uD0A4\uC9C0(pnpm-workspace.yaml, package.json workspaces) import\uB294 \uD574\uC11D\uD558\uACE0, \uADF8 \uBC16\uC758 \uD328\uD0A4\uC9C0 \uC774\uB984\uACFC \uBC88\uB4E4\uB7EC \uC124\uC815\uC5D0\uB9CC \uC788\uB294 \uBCC4\uCE6D\uC740 \uD574\uC11D\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
   "arc001.cycle": "\uD30C\uC77C {count}\uAC1C\uAC00 \uC11C\uB85C \uBD88\uB7EC\uC624\uBA70 \uC21C\uD658\uD569\uB2C8\uB2E4: {cycle}",
   "arc001.fix": "\uACF5\uD1B5 \uBD80\uBD84\uC744 \uBCC4\uB3C4 \uBAA8\uB4C8\uB85C \uC62E\uACA8 {count}\uAC1C \uD30C\uC77C\uC774 \uADF8 \uBAA8\uB4C8\uC744 \uBD88\uB7EC\uC624\uAC8C \uD558\uAC70\uB098, import \uD558\uB098\uC758 \uBC29\uD5A5\uC744 \uBC14\uAFD4 \uC21C\uD658\uC744 \uB04A\uC73C\uC138\uC694.",
-  "arc002.scope": "\uC0C1\uB300 \uACBD\uB85C import(./, ../)\uB97C \uD504\uB85C\uC81D\uD2B8 \uD30C\uC77C \uBAA9\uB85D\uACFC \uB9DE\uCDB0 \uBD05\uB2C8\uB2E4. \uD754\uD788 \uC4F0\uB294 \uD655\uC7A5\uC790\uC640 index \uD30C\uC77C\uB3C4 \uD655\uC778\uD569\uB2C8\uB2E4.",
+  "arc002.scope": "\uC0C1\uB300 \uACBD\uB85C import(./, ../)\uC640 tsconfig/jsconfig \uACBD\uB85C \uBCC4\uCE6D\uC744 \uD504\uB85C\uC81D\uD2B8 \uD30C\uC77C \uBAA9\uB85D\uACFC \uB9DE\uCDB0 \uBD05\uB2C8\uB2E4. \uD754\uD788 \uC4F0\uB294 \uD655\uC7A5\uC790\uC640 index \uD30C\uC77C\uB3C4 \uD655\uC778\uD569\uB2C8\uB2E4. \uD0C0\uC785 \uC804\uC6A9 import\uC640 \uACBD\uB85C\uAC00 \uBB38\uC790\uC5F4\uB85C \uC801\uD78C import()\uB3C4 \uD655\uC778\uD569\uB2C8\uB2E4. \uC6CC\uD06C\uC2A4\uD398\uC774\uC2A4 \uD328\uD0A4\uC9C0 import\uB294 \uAE68\uC9C4 \uAC83\uC73C\uB85C \uBCF4\uACE0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.",
   "arc002.missing": 'import "{spec}"\uC5D0 \uB9DE\uB294 \uD30C\uC77C\uC774 \uD504\uB85C\uC81D\uD2B8\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4.',
   "arc002.fix": '"{spec}" \uACBD\uB85C\uB97C \uACE0\uCE58\uAC70\uB098 \uBE60\uC9C4 \uD30C\uC77C\uC744 \uCD94\uAC00\uD558\uC138\uC694. \uBE4C\uB4DC\uD560 \uB54C \uC0DD\uC131\uB418\uB294 \uD30C\uC77C\uC774\uB77C\uBA74 \uBB34\uC2DC\uD574\uB3C4 \uB429\uB2C8\uB2E4.',
   "arc002.unverified.partialListing": "\uD30C\uC77C \uBAA9\uB85D\uC774 \uC644\uC804\uD558\uC9C0 \uC54A\uC544 \uC774 import\uB294 \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
@@ -10667,7 +13210,9 @@ var koT = {
   "arc.reason.capped": "\uACB0\uACFC\uB294 \uCC98\uC74C 50\uAC1C\uAE4C\uC9C0\uB9CC \uBCF4\uC5EC \uC90D\uB2C8\uB2E4.",
   "arc.reason.listIncomplete": "\uD30C\uC77C \uBAA9\uB85D\uC774 \uC644\uC804\uD558\uC9C0 \uC54A\uC544 \uC77C\uBD80 import\uB294 \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "rule.DUP-001": "\uC911\uBCF5 \uCF54\uB4DC \uBE14\uB85D",
-  "dup001.scope": "\uC18C\uC2A4 \uD30C\uC77C(JS/TS, Python, Go, Rust, Java, Kotlin, C#, PHP, Ruby, Swift)\uC744 \uC55E\uB4A4 \uACF5\uBC31\uC744 \uC815\uB9AC\uD55C \uB4A4 \uC904 \uB2E8\uC704\uB85C \uBE44\uAD50\uD569\uB2C8\uB2E4. \uBE48 \uC904, \uC8FC\uC11D, \uAD04\uD638\uB9CC \uC788\uB294 \uC904\uC740 \uAC74\uB108\uB701\uB2C8\uB2E4. \uC758\uBBF8 \uC788\uB294 \uC904 6\uC904 \uC774\uC0C1\uC744 \uD55C \uBE14\uB85D\uC73C\uB85C \uBD05\uB2C8\uB2E4. import\xB7using\xB7package\xB7namespace \uC904\uACFC enum \uBA64\uBC84 \uBAA9\uB85D\uC740 \uBE44\uAD50\uD558\uC9C0 \uC54A\uACE0, \uACB9\uCE58\uB294 \uBC18\uBCF5\uC740 \uD55C \uBC88\uB9CC \uBCF4\uC5EC \uC90D\uB2C8\uB2E4.",
+  "dup001.scope": "\uC18C\uC2A4 \uD30C\uC77C\uC744 \uC55E\uB4A4 \uACF5\uBC31\uC744 \uC815\uB9AC\uD55C \uB4A4 \uC904 \uB2E8\uC704\uB85C \uBE44\uAD50\uD569\uB2C8\uB2E4(\uC9C0\uC6D0 \uB9E4\uD2B8\uB9AD\uC2A4\uC758 38\uAC1C \uC5B8\uC5B4: JS/TS, Python\uACFC Jupyter \uB178\uD2B8\uBD81\uC758 \uCF54\uB4DC \uC140, Java, Kotlin, C#, Go, Rust, PHP, Ruby, Swift, C/C++, Dart, Scala, SQL, \uC178 \uC2A4\uD06C\uB9BD\uD2B8 \uB4F1). \uBE48 \uC904, \uC5B8\uC5B4\uBCC4 \uBB38\uBC95\uC758 \uC8FC\uC11D, \uAD04\uD638\uB098 \uD0A4\uC6CC\uB4DC\uB9CC \uC788\uB294 \uC904\uC740 \uAC74\uB108\uB701\uB2C8\uB2E4. \uC758\uBBF8 \uC788\uB294 \uC904 6\uC904 \uC774\uC0C1\uC744 \uD55C \uBE14\uB85D\uC73C\uB85C \uBD05\uB2C8\uB2E4. import\xB7using\xB7package\xB7namespace \uC904\uACFC enum \uBA64\uBC84 \uBAA9\uB85D\uC740 \uBE44\uAD50\uD558\uC9C0 \uC54A\uACE0, \uACB9\uCE58\uB294 \uBC18\uBCF5\uC740 \uD55C \uBC88\uB9CC \uBCF4\uC5EC \uC90D\uB2C8\uB2E4.",
+  "dup001.unverified.notebook.language": "\uC774 \uB178\uD2B8\uBD81\uC758 \uCEE4\uB110\uC774\uB098 \uC5B8\uC5B4\uAC00 Python\uC774 \uC544\uB2C8\uC5B4\uC11C \uC140\uC744 \uBE44\uAD50\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+  "dup001.unverified.notebook.unreadable": "\uC774 \uD30C\uC77C\uC744 Jupyter \uB178\uD2B8\uBD81\uC73C\uB85C \uC77D\uC9C0 \uBABB\uD574(\uC62C\uBC14\uB978 \uB178\uD2B8\uBD81 JSON\uC774 \uC544\uB2D8) \uBE44\uAD50\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
   "dup001.block": "\uC758\uBBF8 \uC788\uB294 {lines}\uC904({range}\uD589)\uC774 {copies}\uACF3\uC5D0 \uBC18\uBCF5\uB429\uB2C8\uB2E4.",
   "dup001.blockOverlap": "\uC758\uBBF8 \uC788\uB294 {lines}\uC904({range}\uD589)\uC774 {copies}\uACF3\uC5D0 \uC804\uBD80 \uB610\uB294 \uC77C\uBD80 \uBC18\uBCF5\uB429\uB2C8\uB2E4. \uACB9\uCE58\uB294 \uBC18\uBCF5\uC740 \uD55C \uBC88\uB9CC \uBCF4\uC5EC \uC90D\uB2C8\uB2E4.",
   "dup001.fix": "\uACF5\uD1B5 \uCF54\uB4DC\uB97C \uD568\uC218\uB098 \uBAA8\uB4C8 \uD558\uB098\uB85C \uC62E\uAE30\uACE0 {copies}\uACF3\uC5D0\uC11C \uBD88\uB7EC \uC4F0\uC138\uC694.",
@@ -10680,7 +13225,18 @@ var koT = {
   "agt002.scope": '\uC9C0\uC2DC \uD30C\uC77C\uB4E4\uC5D0 \uBD84\uBA85\uD558\uAC8C \uC801\uD78C \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790(npm, pnpm, yarn, bun), \uB4E4\uC5EC\uC4F0\uAE30(\uACF5\uBC31, \uD0ED), Node.js \uBC84\uC804 \uADDC\uCE59\uC744 \uC601\uC5B4\xB7\uD55C\uAD6D\uC5B4\xB7\uC77C\uBCF8\uC5B4\xB7\uC911\uAD6D\uC5B4 \uBB38\uC7A5\uC5D0\uC11C \uBE44\uAD50\uD569\uB2C8\uB2E4. \uBD80\uC815\uBB38("npm\uC744 \uC0AC\uC6A9\uD558\uC9C0 \uB9C8\uC138\uC694")\uC740 \uADDC\uCE59\uC73C\uB85C \uBCF4\uC9C0 \uC54A\uACE0, \uD2B9\uC815 \uD658\uACBD\uC774\uB098 \uD3F4\uB354\uC5D0\uB9CC \uC801\uC6A9\uB418\uB294 \uADDC\uCE59\uC740 \uAC19\uC740 \uD658\uACBD\xB7\uD3F4\uB354\uC758 \uADDC\uCE59\uACFC\uB9CC \uBE44\uAD50\uD558\uBA70, \uC801\uD78C \uBC94\uC704 \uC548\uC758 \uBC84\uC804\uC740 \uC77C\uCE58\uB85C \uBD05\uB2C8\uB2E4. \uACB0\uACFC\uB294 \uAC80\uD1A0\uD560 \uD6C4\uBCF4\uC785\uB2C8\uB2E4.',
   "agt.verify": "\uAC19\uC740 \uAC80\uC0AC\uB97C \uB2E4\uC2DC \uC2E4\uD589\uD574 {path}:{line}\uC774(\uAC00) \uB354 \uC774\uC0C1 \uB098\uC624\uC9C0 \uC54A\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694.",
   "rule.DOC-001": "\uBB38\uC11C\uC640 \uD504\uB85C\uC81D\uD2B8 \uBD88\uC77C\uCE58",
+  "rule.DOC-002": "\uBB38\uC11C\uC758 API \uACBD\uB85C\uC640 \uB77C\uC6B0\uD2B8",
   "doc001.scope": "\uC9C0\uC2DC \uD30C\uC77C\uACFC README\uC758 \uBA85\uB839\xB7\uACBD\uB85C\uB97C \uD504\uB85C\uC81D\uD2B8\uC640 \uBE44\uAD50\uD569\uB2C8\uB2E4. \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uC640 \uC7A0\uAE08 \uD30C\uC77C, npm/pnpm/yarn \uC2A4\uD06C\uB9BD\uD2B8\uC640 package.json, \uCF54\uB4DC \uD45C\uAE30 \uC18D \uD30C\uC77C \uACBD\uB85C\uC640 \uD30C\uC77C \uBAA9\uB85D, Docker \uBA85\uB839\uACFC Dockerfile\xB7compose \uD30C\uC77C. \uD655\uC2E4\uD55C \uACBD\uC6B0\uB9CC \uC54C\uB9AC\uACE0, \uC608\uC2DC\uC640 \uC870\uAC74\uBB38\uC740 \uAC74\uB108\uB701\uB2C8\uB2E4.",
+  "doc002.scope": '\uC9C0\uC2DC \uD30C\uC77C\uACFC README\uC758 \uCF54\uB4DC \uD45C\uAE30\xB7\uCF54\uB4DC \uBE14\uB85D\uC5D0 \uC801\uD78C API \uACBD\uB85C("GET /api/x", localhost\uB85C \uBCF4\uB0B4\uB294 curl)\uB97C \uCF54\uB4DC\uAC00 \uC120\uC5B8\uD55C \uB77C\uC6B0\uD2B8\uC640 \uBE44\uAD50\uD569\uB2C8\uB2E4. \uD30C\uC77C \uAE30\uBC18 \uB77C\uC6B0\uD2B8(Next.js, SvelteKit, Nuxt, Astro), Express\xB7Fastify\xB7Hono\xB7Koa \uD638\uCD9C, FastAPI\xB7Flask\xB7Django, Spring, NestJS, Go \uB77C\uC6B0\uD130, Laravel\uC744 \uC77D\uC2B5\uB2C8\uB2E4. \uB2E4\uB978 \uD30C\uC77C\uC5D0\uC11C \uBD99\uB294 \uC811\uB450\uC0AC\uB294 \uBAA8\uB974\uBBC0\uB85C, \uCF54\uB4DC\uC5D0\uC11C \uC120\uC5B8\uD55C \uB77C\uC6B0\uD2B8\uB294 \uACBD\uB85C\uC758 \uB05D\uBD80\uBD84\uACFC \uB9DE\uC73C\uBA74 \uC77C\uCE58\uB85C \uBD05\uB2C8\uB2E4. \uBCC0\uC218\uB85C \uB9CC\uB4E0 \uB77C\uC6B0\uD2B8\uAC00 \uC788\uAC70\uB098 \uC77D\uC9C0 \uC54A\uB294 \uBC29\uC2DD\uC73C\uB85C \uB77C\uC6B0\uD305\uD558\uBA74 \uD310\uC815\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.',
+  "doc002.missing": "\uBB38\uC11C\uC5D0 {method} {path}\uAC00 \uC788\uC9C0\uB9CC \uCF54\uB4DC\uC5D0 \uB9DE\uB294 \uB77C\uC6B0\uD2B8\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
+  "doc002.missing.fix": "\uBB38\uC11C\uB97C \uC9C0\uAE08 \uB77C\uC6B0\uD2B8\uC5D0 \uB9DE\uAC8C \uACE0\uCE58\uAC70\uB098, \uB77C\uC6B0\uD2B8\uAC00 \uC9C0\uC6CC\uC9C0\uAC70\uB098 \uC774\uB984\uC774 \uBC14\uB00C\uC5C8\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694.",
+  "doc002.method": "\uBB38\uC11C\uC5D0 {method} {path}\uAC00 \uC788\uC9C0\uB9CC \uB9DE\uB294 \uB77C\uC6B0\uD2B8\uB294 {methods}\uB9CC \uBC1B\uC2B5\uB2C8\uB2E4.",
+  "doc002.method.fix": "\uBB38\uC11C\uC758 HTTP \uBA54\uC11C\uB4DC\uB97C \uACE0\uCE58\uAC70\uB098 \uB77C\uC6B0\uD2B8\uC5D0 \uADF8 \uBA54\uC11C\uB4DC\uB97C \uCD94\uAC00\uD558\uC138\uC694.",
+  "doc002.verify": "\uAC19\uC740 \uAC80\uC0AC\uB97C \uB2E4\uC2DC \uC2E4\uD589\uD574 \uC774 \uD56D\uBAA9\uC774 \uC0AC\uB77C\uC84C\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694.",
+  "doc002.reason.noClaims": "\uC9C0\uC2DC \uD30C\uC77C\uACFC README\uC5D0 \uC801\uD78C API \uACBD\uB85C\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
+  "doc002.reason.listIncomplete": "\uD30C\uC77C \uBAA9\uB85D\uC774 \uC644\uC804\uD558\uC9C0 \uC54A\uC544 \uC5C6\uB294 \uB77C\uC6B0\uD2B8\uB97C \uD655\uC815\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.",
+  "doc002.reason.noRoutes": "\uCF54\uB4DC\uC5D0\uC11C \uC774 \uADDC\uCE59\uC774 \uC77D\uC744 \uC218 \uC788\uB294 \uB77C\uC6B0\uD2B8\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
+  "doc002.reason.dynamic": "\uBCC0\uC218\uB85C \uB9CC\uB4E4\uAC70\uB098 \uC774 \uADDC\uCE59\uC774 \uC77D\uC9C0 \uC54A\uB294 \uBC29\uC2DD\uC73C\uB85C \uC120\uC5B8\uD55C \uB77C\uC6B0\uD2B8\uAC00 \uC788\uC5B4, \uC5C6\uB294 \uB77C\uC6B0\uD2B8\uB97C \uD655\uC815\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.",
   "doc001.reason.none": "\uC9C0\uC2DC \uD30C\uC77C\uC774\uB098 README\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.",
   "doc001.pm": "\uBA85\uB839\uC740 {used}\uB97C \uC4F0\uC9C0\uB9CC \uD504\uB85C\uC81D\uD2B8\uC5D0\uB294 {expected} \uC7A0\uAE08 \uD30C\uC77C({lockfile})\uB9CC \uC788\uC2B5\uB2C8\uB2E4.",
   "doc001.pm.fix": "\uBA85\uB839\uC744 {expected}\uB85C \uACE0\uCE58\uAC70\uB098, \uD504\uB85C\uC81D\uD2B8\uAC00 {used}\uB85C \uBC14\uB00C\uC5C8\uB2E4\uBA74 {lockfile}\uC744 \uC9C0\uC6B0\uC138\uC694.",
@@ -10713,12 +13269,12 @@ var koT = {
   "agt002.fix": "{topic} \uADDC\uCE59\uC744 \uD558\uB098\uB85C \uC815\uD574 \uACF5\uD1B5 \uD30C\uC77C \uD55C \uACF3\uC5D0\uB9CC \uB0A8\uAE30\uACE0 \uB098\uBA38\uC9C0\uB294 \uC9C0\uC6B0\uC138\uC694.",
   "rule.DEP-001": "\uC758\uC874\uC131 \uBC84\uC804 \uACE0\uC815",
   "rule.DEP-002": "\uC54C\uB824\uC9C4 \uCDE8\uC57D\uC810(OSV)",
-  "dep001.scope": "npm package-lock.json, pnpm-lock.yaml, Python requirements*.txt\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC77D\uC2B5\uB2C8\uB2E4. \uBC94\uC704 \uBC84\uC804, \uB85C\uCEEC \uACBD\uB85C, URL\uC740 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
+  "dep001.scope": "\uB0B4 \uAE30\uAE30\uC5D0\uC11C \uC7A0\uAE08 \uD30C\uC77C\uC758 \uC815\uD655\uD55C \uBC84\uC804\uC744 \uC77D\uC2B5\uB2C8\uB2E4: npm, pnpm, Yarn, Bun, Poetry, uv, PDM, Pipenv, Cargo, Composer, Bundler, NuGet, Dart Pub, Go(go.mod\uC758 require \uBC84\uC804), Gradle, Mix, \uADF8\uB9AC\uACE0 Python requirements*.txt. \uBC94\uC704 \uBC84\uC804, \uC6CC\uD06C\uC2A4\uD398\uC774\uC2A4 \uD328\uD0A4\uC9C0, \uB85C\uCEEC \uACBD\uB85C, git \uC18C\uC2A4, URL, \uC0AC\uB0B4 \uB808\uC9C0\uC2A4\uD2B8\uB9AC \uD328\uD0A4\uC9C0\uB294 \uC81C\uC678 \uBAA9\uB85D\uC5D0 \uD45C\uC2DC\uD569\uB2C8\uB2E4.",
   "dep002.scope": "\uACE0\uB978 \uD328\uD0A4\uC9C0\uB9CC OSV(osv.dev)\uC5D0 \uC870\uD68C\uD558\uBA70, \uC0DD\uD0DC\uACC4\xB7\uC774\uB984\xB7\uC815\uD655\uD55C \uBC84\uC804\uB9CC \uBCF4\uB0C5\uB2C8\uB2E4.",
   "dep001.unpinned": '"{name}"\uC5D0 \uC815\uD655\uD55C \uBC84\uC804\uC774 \uC5C6\uC5B4 \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.',
   "dep001.unpinned.fix": '"{name}"\uC744(\uB97C) \uC2E4\uC81C \uC4F0\uB294 \uBC84\uC804\uC73C\uB85C == \uACE0\uC815\uD558\uAC70\uB098 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uB9CC\uB4DC\uC138\uC694.',
   "dep.verify": "\uAC19\uC740 \uAC80\uC0AC\uB97C \uB2E4\uC2DC \uC2E4\uD589\uD574 {path}:{line}\uC774(\uAC00) \uB354 \uC774\uC0C1 \uB098\uC624\uC9C0 \uC54A\uB294\uC9C0 \uD655\uC778\uD558\uC138\uC694.",
-  "dep.reason.noLockfile": "package-lock.json\uC774\uB098 requirements*.txt\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
+  "dep.reason.noLockfile": "DEP-001\uC774 \uC77D\uC744 \uC218 \uC788\uB294 \uC7A0\uAE08 \uD30C\uC77C(\uB610\uB294 requirements*.txt)\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.",
   "dep002.reason.noConsent": "OSV \uC870\uD68C\uB97C \uC2E4\uD589\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4. \uD328\uD0A4\uC9C0\uB97C \uACE0\uB974\uACE0 \uC804\uC1A1\uC5D0 \uB3D9\uC758\uD558\uC138\uC694.",
   "dep002.reason.partial": "\uC77C\uBD80 OSV \uACB0\uACFC\uB97C \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4(\uC624\uD504\uB77C\uC778, \uD55C\uB3C4 \uB610\uB294 \uCD94\uAC00 \uD398\uC774\uC9C0).",
   "dep002.vuln": "{name}@{version}({ecosystem})\uC774(\uAC00) {advisory}\uC758 \uC601\uD5A5\uC744 \uBC1B\uC2B5\uB2C8\uB2E4. {summary}",
@@ -10790,6 +13346,8 @@ var jaT = {
   "rule.OPS-001": "CI \u3068\u518D\u73FE\u53EF\u80FD\u306A\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB",
   "rule.OPS-002": "\u30C6\u30B9\u30C8",
   "rule.OPS-003": "Dockerfile \u306E\u8A2D\u5B9A",
+  "rule.OPS-004": "\u30B5\u30F3\u30D7\u30EB env \u30D5\u30A1\u30A4\u30EB\u306E\u74B0\u5883\u5909\u6570",
+  "rule.OPS-005": "\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u306E\u5B9F\u884C\u9806\u5E8F\u3068\u4FDD\u5B58\u3055\u308C\u305F\u30A8\u30E9\u30FC",
   "report.project": "\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u5168\u4F53",
   "ops001.scope": "CI \u8A2D\u5B9A(GitHub Actions\u3001GitLab CI\u3001CircleCI\u3001Azure Pipelines\u3001Jenkins\u3001Bitbucket\u3001Travis\u3001Buildkite\u3001Cloud Build)\u3068\u3001\u30EB\u30FC\u30C8\u306E package.json \u306E\u96A3\u306B\u3042\u308B\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u63A2\u3057\u307E\u3059\u3002",
   "ops001.noCi": "CI \u8A2D\u5B9A\u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
@@ -10812,16 +13370,26 @@ var jaT = {
   "ops003.addUrl.fix": "RUN \u30B9\u30C6\u30C3\u30D7\u3067 curl \u304B wget \u3092\u4F7F\u3063\u3066\u30C0\u30A6\u30F3\u30ED\u30FC\u30C9\u3057\u3001\u30C1\u30A7\u30C3\u30AF\u30B5\u30E0\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30ED\u30FC\u30AB\u30EB\u30D5\u30A1\u30A4\u30EB\u306B\u306F COPY \u3092\u4F7F\u3063\u3066\u304F\u3060\u3055\u3044\u3002",
   "ops003.noIgnore": "{path} \u7528\u306E .dockerignore \u304C\u3042\u308A\u307E\u305B\u3093\u3002",
   "ops003.noIgnore.fix": ".git\u3001node_modules\u3001.env\u3001\u30D3\u30EB\u30C9\u6210\u679C\u7269\u3092\u9664\u304F .dockerignore \u3092\u8FFD\u52A0\u3057\u3001\u30A4\u30E1\u30FC\u30B8\u306B\u5165\u3089\u306A\u3044\u3088\u3046\u306B\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "ops004.scope": "\u30B5\u30F3\u30D7\u30EB env \u30D5\u30A1\u30A4\u30EB(.env.example\u3001.env.sample \u306A\u3069)\u304C\u3042\u308B\u3068\u304D\u3001\u30B3\u30FC\u30C9\u304C\u540D\u524D\u3092\u6587\u5B57\u5217\u3067\u66F8\u3044\u3066\u8AAD\u3080\u74B0\u5883\u5909\u6570(process.env\u3001import.meta.env\u3001os.getenv\u3001os.Getenv\u3001ENV\u3001getenv\u3001env::var\u3001System.getenv\u3001Environment.GetEnvironmentVariable)\u304C\u3001\u305D\u306E\u30D5\u30A1\u30A4\u30EB\u304B\u540C\u3058\u30D5\u30A9\u30EB\u30C0\u30FB\u4E0A\u4F4D\u30D5\u30A9\u30EB\u30C0\u306E env \u30D5\u30A1\u30A4\u30EB\u306B\u3042\u308B\u304B\u3092\u78BA\u8A8D\u3057\u307E\u3059\u3002\u30C6\u30B9\u30C8\u30D5\u30A1\u30A4\u30EB\u3001\u5909\u6570\u3067\u540D\u524D\u3092\u6E21\u3059\u8AAD\u307F\u53D6\u308A\u3001\u5B9F\u884C\u74B0\u5883\u30FBCI\u30FB\u30DB\u30B9\u30C6\u30A3\u30F3\u30B0\u304C\u6C7A\u3081\u308B\u540D\u524D\u306F\u78BA\u8A8D\u3057\u307E\u305B\u3093\u3002",
+  "ops004.undocumented": "\u30B3\u30FC\u30C9\u306F {name} \u3092\u8AAD\u307F\u307E\u3059\u304C\u3001{example} \u306B\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
+  "ops004.undocumented.fix": "{example} \u306B {name}= \u3068\u4F8B\u306E\u5024\u3001\u77ED\u3044\u8AAC\u660E\u3092\u8FFD\u52A0\u3057\u3001\u65B0\u3057\u304F\u8A2D\u5B9A\u3059\u308B\u4EBA\u304C\u3053\u306E\u5024\u3092\u5165\u308C\u3089\u308C\u308B\u3088\u3046\u306B\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "ops.verify": "\u540C\u3058\u691C\u67FB\u3092\u518D\u5B9F\u884C\u3057\u3001\u3053\u306E\u9805\u76EE\u304C\u8868\u793A\u3055\u308C\u306A\u304F\u306A\u3063\u305F\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "ops.reason.listIncomplete": "\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u304C\u4E0D\u5B8C\u5168\u306A\u305F\u3081\u3001\u8DB3\u308A\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u306F\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "ops.reason.noDocker": "Dockerfile \u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "ops.reason.noEnvExample": "\u30B5\u30F3\u30D7\u30EB env \u30D5\u30A1\u30A4\u30EB(.env.example \u306A\u3069)\u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "ops005.scope": "\u4FDD\u5B58\u3055\u308C\u305F Jupyter \u30CE\u30FC\u30C8\u30D6\u30C3\u30AF(.ipynb)\u306E\u30B3\u30FC\u30C9\u30BB\u30EB\u3054\u3068\u306E\u5B9F\u884C\u756A\u53F7\u3068\u51FA\u529B\u3092\u8AAD\u307F\u307E\u3059\u3002\u30B3\u30FC\u30C9\u30BB\u30EB\u304C\u9806\u756A\u306B\u5B9F\u884C\u3055\u308C\u305F\u304B(\u756A\u53F7\u304C\u623B\u3089\u306A\u3044\u3002\u30BB\u30EB\u306E\u518D\u5B9F\u884C\u3067\u98DB\u3093\u3060\u756A\u53F7\u306F\u554F\u984C\u306A\u3057)\u3068\u3001\u30A8\u30E9\u30FC\u51FA\u529B\u304C\u4FDD\u5B58\u3055\u308C\u3066\u3044\u306A\u3044\u304B\u3092\u78BA\u8A8D\u3057\u307E\u3059\u3002\u4F55\u3082\u5B9F\u884C\u305B\u305A\u3001\u51FA\u529B\u3092\u6D88\u3057\u305F\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u306F\u5408\u683C\u3067\u3059\u3002raises-exception \u30BF\u30B0\u306E\u4ED8\u3044\u305F\u30BB\u30EB\u306E\u30A8\u30E9\u30FC\u306F\u610F\u56F3\u3057\u305F\u3082\u306E\u3068\u307F\u306A\u3057\u307E\u3059\u3002.ipynb_checkpoints \u306E\u81EA\u52D5\u4FDD\u5B58\u30B3\u30D4\u30FC\u306F\u78BA\u8A8D\u3057\u307E\u305B\u3093\u3002",
+  "ops005.outOfOrder": "\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u304C\u4E0A\u304B\u3089\u9806\u306B\u5B9F\u884C\u3055\u308C\u3066\u3044\u307E\u305B\u3093: \u30BB\u30EB {cell} \u304C [{count}] \u3067\u5B9F\u884C\u3055\u308C\u307E\u3057\u305F\u304C\u3001\u305D\u306E\u4E0A\u306E\u30BB\u30EB\u306F\u3059\u3067\u306B [{previous}] \u3067\u5B9F\u884C\u3055\u308C\u3066\u3044\u307E\u3057\u305F\u3002",
+  "ops005.outOfOrder.fix": "\u30AB\u30FC\u30CD\u30EB\u3092\u518D\u8D77\u52D5\u3057\u3066\u3059\u3079\u3066\u306E\u30BB\u30EB\u3092\u5B9F\u884C\u3057\u3066\u304B\u3089\u4FDD\u5B58\u3057\u3001\u4FDD\u5B58\u3055\u308C\u305F\u7D50\u679C\u304C\u9806\u756A\u3069\u304A\u308A\u306E\u5B9F\u884C\u7D50\u679C\u306B\u306A\u308B\u3088\u3046\u306B\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u5931\u6557\u3059\u308B\u5834\u5408\u306F\u3001\u9806\u756A\u3092\u5909\u3048\u3066\u5B9F\u884C\u3057\u305F\u30BB\u30EB\u306B\u4F9D\u5B58\u3057\u3066\u3044\u307E\u3059\u3002",
+  "ops005.errorOutput": "\u30BB\u30EB {cell} \u306B\u30A8\u30E9\u30FC\u51FA\u529B({ename})\u304C\u6B8B\u3063\u305F\u307E\u307E\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u304C\u4FDD\u5B58\u3055\u308C\u3066\u3044\u307E\u3059\u3002",
+  "ops005.errorOutput.fix": "\u30BB\u30EB\u3092\u76F4\u3057\u3066\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u3092\u6700\u521D\u304B\u3089\u5B9F\u884C\u3057\u76F4\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30A8\u30E9\u30FC\u304C\u610F\u56F3\u3057\u305F\u3082\u306E\u306A\u3089\u3001\u30B3\u30DF\u30C3\u30C8\u524D\u306B\u51FA\u529B\u3092\u6D88\u3057\u3066\u304F\u3060\u3055\u3044(\u4F8B: nbstripout)\u3002",
+  "ops.reason.noNotebook": "\u30B3\u30FC\u30C9\u30BB\u30EB\u306E\u3042\u308B Jupyter \u30CE\u30FC\u30C8\u30D6\u30C3\u30AF(.ipynb)\u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "ops.reason.noCode": "\u30BD\u30FC\u30B9\u30B3\u30FC\u30C9\u3084\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CB\u30D5\u30A7\u30B9\u30C8\u304C\u306A\u3044\u305F\u3081\u3001CI \u3068\u30C6\u30B9\u30C8\u306E\u70B9\u691C\u306F\u5BFE\u8C61\u5916\u3067\u3059\u3002",
   "rule.ARC-001": "\u5FAA\u74B0\u53C2\u7167",
   "rule.ARC-002": "\u58CA\u308C\u305F\u76F8\u5BFE\u30D1\u30B9\u306E import",
-  "arc001.scope": "JS/TS/Vue/Svelte \u30D5\u30A1\u30A4\u30EB\u306E\u9759\u7684 import(import\u30FBexport from\u3001\u526F\u4F5C\u7528 import\u3001require)\u3092\u8AAD\u307F\u307E\u3059\u3002\u578B\u306E\u307F\u306E import \u3068\u52D5\u7684 import \u306F\u9664\u304D\u3001\u30D1\u30C3\u30B1\u30FC\u30B8\u540D\u3068\u30D1\u30B9\u30A8\u30A4\u30EA\u30A2\u30B9\u306F\u89E3\u6C7A\u3057\u307E\u305B\u3093\u3002",
+  "arc001.scope": "JS/TS/Vue/Svelte/Astro \u30D5\u30A1\u30A4\u30EB(Astro \u306F frontmatter \u3068 Astro \u304C\u30D0\u30F3\u30C9\u30EB\u3059\u308B <script>)\u306E\u9759\u7684 import(import\u30FBexport from\u3001\u526F\u4F5C\u7528 import\u3001require)\u3092\u8AAD\u307F\u307E\u3059\u3002\u578B\u306E\u307F\u306E import\u3001\u52D5\u7684 import\u3001\u30AF\u30A8\u30EA\u4ED8\u304D import(?raw\u3001?url)\u306F\u8AAD\u307F\u8FBC\u307F\u9806\u306B\u542B\u3081\u307E\u305B\u3093\u3002tsconfig/jsconfig \u306E\u30D1\u30B9\u30A8\u30A4\u30EA\u30A2\u30B9(paths\u3001baseUrl)\u3068\u30EA\u30DD\u30B8\u30C8\u30EA\u5185\u306E\u30EF\u30FC\u30AF\u30B9\u30DA\u30FC\u30B9\u30D1\u30C3\u30B1\u30FC\u30B8(pnpm-workspace.yaml\u3001package.json workspaces)\u306E import \u306F\u89E3\u6C7A\u3057\u3001\u305D\u308C\u4EE5\u5916\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u540D\u3068\u30D0\u30F3\u30C9\u30E9\u30FC\u8A2D\u5B9A\u3060\u3051\u306E\u30A8\u30A4\u30EA\u30A2\u30B9\u306F\u89E3\u6C7A\u3057\u307E\u305B\u3093\u3002",
   "arc001.cycle": "{count} \u500B\u306E\u30D5\u30A1\u30A4\u30EB\u304C\u4E92\u3044\u306B\u8AAD\u307F\u8FBC\u307F\u3001\u5FAA\u74B0\u3057\u3066\u3044\u307E\u3059: {cycle}",
   "arc001.fix": "\u5171\u901A\u90E8\u5206\u3092\u5225\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u79FB\u3057\u3066 {count} \u500B\u306E\u30D5\u30A1\u30A4\u30EB\u304B\u3089\u8AAD\u307F\u8FBC\u3080\u304B\u3001import \u306E\u5411\u304D\u3092 1 \u3064\u5909\u3048\u3066\u5FAA\u74B0\u3092\u65AD\u3063\u3066\u304F\u3060\u3055\u3044\u3002",
-  "arc002.scope": "\u76F8\u5BFE\u30D1\u30B9\u306E import(./\u3001../)\u3092\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u3068\u7167\u5408\u3057\u307E\u3059\u3002\u3088\u304F\u4F7F\u3046\u62E1\u5F35\u5B50\u3068 index \u30D5\u30A1\u30A4\u30EB\u3082\u78BA\u8A8D\u3057\u307E\u3059\u3002",
+  "arc002.scope": "\u76F8\u5BFE\u30D1\u30B9\u306E import(./\u3001../)\u3068 tsconfig/jsconfig \u306E\u30D1\u30B9\u30A8\u30A4\u30EA\u30A2\u30B9\u3092\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u3068\u7167\u5408\u3057\u307E\u3059\u3002\u3088\u304F\u4F7F\u3046\u62E1\u5F35\u5B50\u3068 index \u30D5\u30A1\u30A4\u30EB\u3082\u78BA\u8A8D\u3057\u307E\u3059\u3002\u578B\u306E\u307F\u306E import \u3068\u3001\u30D1\u30B9\u304C\u6587\u5B57\u5217\u3067\u66F8\u304B\u308C\u305F import() \u3082\u78BA\u8A8D\u3057\u307E\u3059\u3002\u30EF\u30FC\u30AF\u30B9\u30DA\u30FC\u30B9\u30D1\u30C3\u30B1\u30FC\u30B8\u306E import \u306F\u58CA\u308C\u305F\u3082\u306E\u3068\u3057\u3066\u5831\u544A\u3057\u307E\u305B\u3093\u3002",
   "arc002.missing": 'import "{spec}" \u306B\u4E00\u81F4\u3059\u308B\u30D5\u30A1\u30A4\u30EB\u304C\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306B\u3042\u308A\u307E\u305B\u3093\u3002',
   "arc002.fix": '"{spec}" \u306E\u30D1\u30B9\u3092\u76F4\u3059\u304B\u3001\u8DB3\u308A\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30D3\u30EB\u30C9\u6642\u306B\u751F\u6210\u3055\u308C\u308B\u30D5\u30A1\u30A4\u30EB\u306A\u3089\u7121\u8996\u3057\u3066\u304B\u307E\u3044\u307E\u305B\u3093\u3002',
   "arc002.unverified.partialListing": "\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u304C\u4E0D\u5B8C\u5168\u306A\u305F\u3081\u3001\u3053\u306E import \u306F\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
@@ -10833,7 +13401,9 @@ var jaT = {
   "arc.reason.capped": "\u7D50\u679C\u306F\u6700\u521D\u306E 50 \u4EF6\u3060\u3051\u3092\u8868\u793A\u3057\u307E\u3059\u3002",
   "arc.reason.listIncomplete": "\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u304C\u4E0D\u5B8C\u5168\u306A\u305F\u3081\u3001\u4E00\u90E8\u306E import \u306F\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "rule.DUP-001": "\u91CD\u8907\u3057\u305F\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF",
-  "dup001.scope": "\u30BD\u30FC\u30B9\u30D5\u30A1\u30A4\u30EB(JS/TS\u3001Python\u3001Go\u3001Rust\u3001Java\u3001Kotlin\u3001C#\u3001PHP\u3001Ruby\u3001Swift)\u3092\u524D\u5F8C\u306E\u7A7A\u767D\u3092\u6574\u3048\u3066\u884C\u5358\u4F4D\u3067\u6BD4\u8F03\u3057\u307E\u3059\u3002\u7A7A\u884C\u3001\u30B3\u30E1\u30F3\u30C8\u3001\u62EC\u5F27\u3060\u3051\u306E\u884C\u306F\u9664\u304D\u307E\u3059\u3002\u610F\u5473\u306E\u3042\u308B 6 \u884C\u4EE5\u4E0A\u3092 1 \u30D6\u30ED\u30C3\u30AF\u3068\u3057\u307E\u3059\u3002import\u30FBusing\u30FBpackage\u30FBnamespace \u306E\u884C\u3068 enum \u306E\u30E1\u30F3\u30D0\u30FC\u4E00\u89A7\u306F\u6BD4\u8F03\u305B\u305A\u3001\u91CD\u306A\u308B\u7E70\u308A\u8FD4\u3057\u306F 1 \u4EF6\u306B\u307E\u3068\u3081\u307E\u3059\u3002",
+  "dup001.scope": "\u30BD\u30FC\u30B9\u30D5\u30A1\u30A4\u30EB\u3092\u524D\u5F8C\u306E\u7A7A\u767D\u3092\u6574\u3048\u3066\u884C\u5358\u4F4D\u3067\u6BD4\u8F03\u3057\u307E\u3059(\u30B5\u30DD\u30FC\u30C8\u30DE\u30C8\u30EA\u30AF\u30B9\u306E 38 \u8A00\u8A9E: JS/TS\u3001Python \u3068 Jupyter \u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u306E\u30B3\u30FC\u30C9\u30BB\u30EB\u3001Java\u3001Kotlin\u3001C#\u3001Go\u3001Rust\u3001PHP\u3001Ruby\u3001Swift\u3001C/C++\u3001Dart\u3001Scala\u3001SQL\u3001\u30B7\u30A7\u30EB\u30B9\u30AF\u30EA\u30D7\u30C8\u306A\u3069)\u3002\u7A7A\u884C\u3001\u5404\u8A00\u8A9E\u306E\u69CB\u6587\u306B\u3088\u308B\u30B3\u30E1\u30F3\u30C8\u3001\u62EC\u5F27\u3084\u30AD\u30FC\u30EF\u30FC\u30C9\u3060\u3051\u306E\u884C\u306F\u9664\u304D\u307E\u3059\u3002\u610F\u5473\u306E\u3042\u308B 6 \u884C\u4EE5\u4E0A\u3092 1 \u30D6\u30ED\u30C3\u30AF\u3068\u3057\u307E\u3059\u3002import\u30FBusing\u30FBpackage\u30FBnamespace \u306E\u884C\u3068 enum \u306E\u30E1\u30F3\u30D0\u30FC\u4E00\u89A7\u306F\u6BD4\u8F03\u305B\u305A\u3001\u91CD\u306A\u308B\u7E70\u308A\u8FD4\u3057\u306F 1 \u4EF6\u306B\u307E\u3068\u3081\u307E\u3059\u3002",
+  "dup001.unverified.notebook.language": "\u3053\u306E\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u306E\u30AB\u30FC\u30CD\u30EB\u307E\u305F\u306F\u8A00\u8A9E\u304C Python \u3067\u306F\u306A\u3044\u305F\u3081\u3001\u30BB\u30EB\u3092\u6BD4\u8F03\u3057\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "dup001.unverified.notebook.unreadable": "\u3053\u306E\u30D5\u30A1\u30A4\u30EB\u3092 Jupyter \u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u3068\u3057\u3066\u8AAD\u3081\u306A\u304B\u3063\u305F(\u6B63\u3057\u3044\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF JSON \u3067\u306F\u306A\u3044)\u305F\u3081\u3001\u6BD4\u8F03\u3057\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "dup001.block": "\u610F\u5473\u306E\u3042\u308B {lines} \u884C({range} \u884C\u76EE)\u304C {copies} \u304B\u6240\u3067\u7E70\u308A\u8FD4\u3055\u308C\u3066\u3044\u307E\u3059\u3002",
   "dup001.blockOverlap": "\u610F\u5473\u306E\u3042\u308B {lines} \u884C({range} \u884C\u76EE)\u304C {copies} \u304B\u6240\u3067\u5168\u4F53\u307E\u305F\u306F\u4E00\u90E8\u7E70\u308A\u8FD4\u3055\u308C\u3066\u3044\u307E\u3059\u3002\u91CD\u306A\u308B\u7E70\u308A\u8FD4\u3057\u306F 1 \u4EF6\u306B\u307E\u3068\u3081\u3066\u3044\u307E\u3059\u3002",
   "dup001.fix": "\u5171\u901A\u306E\u30B3\u30FC\u30C9\u3092 1 \u3064\u306E\u95A2\u6570\u304B\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u307E\u3068\u3081\u3001{copies} \u304B\u6240\u304B\u3089\u547C\u3073\u51FA\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
@@ -10846,7 +13416,18 @@ var jaT = {
   "agt002.scope": "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306B\u660E\u78BA\u306B\u66F8\u304B\u308C\u305F\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC(npm\u3001pnpm\u3001yarn\u3001bun)\u3001\u30A4\u30F3\u30C7\u30F3\u30C8(\u30B9\u30DA\u30FC\u30B9\u3001\u30BF\u30D6)\u3001Node.js \u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306E\u30EB\u30FC\u30EB\u3092\u3001\u82F1\u8A9E\u30FB\u97D3\u56FD\u8A9E\u30FB\u65E5\u672C\u8A9E\u30FB\u4E2D\u56FD\u8A9E\u306E\u6587\u304B\u3089\u6BD4\u3079\u307E\u3059\u3002\u5426\u5B9A\u6587(\u300Cnpm \u3092\u4F7F\u308F\u306A\u3044\u3067\u300D)\u306F\u30EB\u30FC\u30EB\u3068\u307F\u306A\u3055\u305A\u3001\u7279\u5B9A\u306E\u74B0\u5883\u3084\u30D5\u30A9\u30EB\u30C0\u30FC\u3060\u3051\u306E\u30EB\u30FC\u30EB\u306F\u540C\u3058\u74B0\u5883\u30FB\u30D5\u30A9\u30EB\u30C0\u30FC\u306E\u30EB\u30FC\u30EB\u3068\u3060\u3051\u6BD4\u3079\u3001\u66F8\u304B\u308C\u305F\u7BC4\u56F2\u5185\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306F\u4E00\u81F4\u3068\u307F\u306A\u3057\u307E\u3059\u3002\u7D50\u679C\u306F\u78BA\u8A8D\u304C\u5FC5\u8981\u306A\u5019\u88DC\u3067\u3059\u3002",
   "agt.verify": "\u540C\u3058\u691C\u67FB\u3092\u518D\u5B9F\u884C\u3057\u3001{path}:{line} \u304C\u8868\u793A\u3055\u308C\u306A\u304F\u306A\u3063\u305F\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "rule.DOC-001": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u3068\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u4E0D\u4E00\u81F4",
+  "rule.DOC-002": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306E API \u30D1\u30B9\u3068\u30EB\u30FC\u30C8",
   "doc001.scope": "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3068 README \u306E\u30B3\u30DE\u30F3\u30C9\u30FB\u30D1\u30B9\u3092\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u3068\u6BD4\u3079\u307E\u3059\u3002\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u3068\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3001npm/pnpm/yarn \u306E\u30B9\u30AF\u30EA\u30D7\u30C8\u3068 package.json\u3001\u30B3\u30FC\u30C9\u8868\u8A18\u5185\u306E\u30D5\u30A1\u30A4\u30EB\u30D1\u30B9\u3068\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u3001Docker \u30B3\u30DE\u30F3\u30C9\u3068 Dockerfile\u30FBcompose \u30D5\u30A1\u30A4\u30EB\u3002\u78BA\u5B9F\u306A\u5834\u5408\u3060\u3051\u5831\u544A\u3057\u3001\u4F8B\u3068\u6761\u4EF6\u6587\u306F\u98DB\u3070\u3057\u307E\u3059\u3002",
+  "doc002.scope": "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3068 README \u306E\u30B3\u30FC\u30C9\u8868\u8A18\u30FB\u30B3\u30FC\u30C9\u30D6\u30ED\u30C3\u30AF\u306B\u3042\u308B API \u30D1\u30B9(\u300CGET /api/x\u300D\u3001localhost \u3078\u306E curl)\u3092\u3001\u30B3\u30FC\u30C9\u304C\u5BA3\u8A00\u3059\u308B\u30EB\u30FC\u30C8\u3068\u6BD4\u3079\u307E\u3059\u3002\u30D5\u30A1\u30A4\u30EB\u30D9\u30FC\u30B9\u306E\u30EB\u30FC\u30C8(Next.js\u3001SvelteKit\u3001Nuxt\u3001Astro)\u3001Express\u30FBFastify\u30FBHono\u30FBKoa \u306E\u547C\u3073\u51FA\u3057\u3001FastAPI\u30FBFlask\u30FBDjango\u3001Spring\u3001NestJS\u3001Go \u306E\u30EB\u30FC\u30BF\u30FC\u3001Laravel \u3092\u8AAD\u307F\u307E\u3059\u3002\u5225\u306E\u30D5\u30A1\u30A4\u30EB\u3067\u4ED8\u304F\u30D7\u30EC\u30D5\u30A3\u30C3\u30AF\u30B9\u306F\u5206\u304B\u3089\u306A\u3044\u305F\u3081\u3001\u30B3\u30FC\u30C9\u3067\u5BA3\u8A00\u3057\u305F\u30EB\u30FC\u30C8\u306F\u30D1\u30B9\u306E\u672B\u5C3E\u3068\u5408\u3048\u3070\u4E00\u81F4\u3068\u307F\u306A\u3057\u307E\u3059\u3002\u5909\u6570\u3067\u4F5C\u308B\u30EB\u30FC\u30C8\u304C\u3042\u308B\u5834\u5408\u3084\u3001\u8AAD\u307E\u306A\u3044\u65B9\u5F0F\u3067\u30EB\u30FC\u30C6\u30A3\u30F3\u30B0\u3057\u3066\u3044\u308B\u5834\u5408\u306F\u5224\u5B9A\u3057\u307E\u305B\u3093\u3002",
+  "doc002.missing": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306B {method} {path} \u304C\u3042\u308A\u307E\u3059\u304C\u3001\u5408\u3046\u30EB\u30FC\u30C8\u304C\u30B3\u30FC\u30C9\u306B\u3042\u308A\u307E\u305B\u3093\u3002",
+  "doc002.missing.fix": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u3092\u73FE\u5728\u306E\u30EB\u30FC\u30C8\u306B\u5408\u308F\u305B\u3066\u76F4\u3059\u304B\u3001\u30EB\u30FC\u30C8\u304C\u524A\u9664\u30FB\u6539\u540D\u3055\u308C\u3066\u3044\u306A\u3044\u304B\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "doc002.method": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306B {method} {path} \u304C\u3042\u308A\u307E\u3059\u304C\u3001\u5408\u3046\u30EB\u30FC\u30C8\u306F {methods} \u3060\u3051\u3092\u53D7\u3051\u4ED8\u3051\u307E\u3059\u3002",
+  "doc002.method.fix": "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306E HTTP \u30E1\u30BD\u30C3\u30C9\u3092\u76F4\u3059\u304B\u3001\u30EB\u30FC\u30C8\u306B\u305D\u306E\u30E1\u30BD\u30C3\u30C9\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "doc002.verify": "\u540C\u3058\u691C\u67FB\u3092\u3082\u3046\u4E00\u5EA6\u5B9F\u884C\u3057\u3001\u3053\u306E\u9805\u76EE\u304C\u6D88\u3048\u305F\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+  "doc002.reason.noClaims": "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3068 README \u306B API \u30D1\u30B9\u304C\u3042\u308A\u307E\u305B\u3093\u3002",
+  "doc002.reason.listIncomplete": "\u30D5\u30A1\u30A4\u30EB\u4E00\u89A7\u304C\u5B8C\u5168\u3067\u306F\u306A\u3044\u305F\u3081\u3001\u306A\u3044\u30EB\u30FC\u30C8\u3092\u78BA\u5B9A\u3067\u304D\u307E\u305B\u3093\u3002",
+  "doc002.reason.noRoutes": "\u3053\u306E\u30EB\u30FC\u30EB\u304C\u8AAD\u3081\u308B\u30EB\u30FC\u30C8\u304C\u30B3\u30FC\u30C9\u306B\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "doc002.reason.dynamic": "\u5909\u6570\u3067\u4F5C\u308B\u3001\u307E\u305F\u306F\u3053\u306E\u30EB\u30FC\u30EB\u304C\u8AAD\u307E\u306A\u3044\u65B9\u5F0F\u3067\u5BA3\u8A00\u3057\u305F\u30EB\u30FC\u30C8\u304C\u3042\u308B\u305F\u3081\u3001\u306A\u3044\u30EB\u30FC\u30C8\u3092\u78BA\u5B9A\u3067\u304D\u307E\u305B\u3093\u3002",
   "doc001.reason.none": "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3082 README \u3082\u3042\u308A\u307E\u305B\u3093\u3002",
   "doc001.pm": "\u30B3\u30DE\u30F3\u30C9\u306F {used} \u3092\u4F7F\u3044\u307E\u3059\u304C\u3001\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306B\u306F {expected} \u306E\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB({lockfile})\u3057\u304B\u3042\u308A\u307E\u305B\u3093\u3002",
   "doc001.pm.fix": "\u30B3\u30DE\u30F3\u30C9\u3092 {expected} \u7528\u306B\u76F4\u3059\u304B\u3001{used} \u306B\u79FB\u884C\u3057\u305F\u306A\u3089 {lockfile} \u3092\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
@@ -10879,12 +13460,12 @@ var jaT = {
   "agt002.fix": "{topic} \u306E\u30EB\u30FC\u30EB\u3092 1 \u3064\u306B\u6C7A\u3081\u3001\u5171\u901A\u30D5\u30A1\u30A4\u30EB 1 \u304B\u6240\u3060\u3051\u306B\u6B8B\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "rule.DEP-001": "\u4F9D\u5B58\u95A2\u4FC2\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u56FA\u5B9A",
   "rule.DEP-002": "\u65E2\u77E5\u306E\u8106\u5F31\u6027(OSV)",
-  "dep001.scope": "npm \u306E package-lock.json\u3001pnpm-lock.yaml \u3068 Python \u306E requirements*.txt \u304B\u3089\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001URL \u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
+  "dep001.scope": "\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u306E\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u7AEF\u672B\u5185\u3067\u8AAD\u307F\u53D6\u308A\u307E\u3059: npm\u3001pnpm\u3001Yarn\u3001Bun\u3001Poetry\u3001uv\u3001PDM\u3001Pipenv\u3001Cargo\u3001Composer\u3001Bundler\u3001NuGet\u3001Dart Pub\u3001Go(go.mod \u306E require \u30D0\u30FC\u30B8\u30E7\u30F3)\u3001Gradle\u3001Mix \u3068 Python \u306E requirements*.txt\u3002\u7BC4\u56F2\u6307\u5B9A\u3001\u30EF\u30FC\u30AF\u30B9\u30DA\u30FC\u30B9\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u3001\u30ED\u30FC\u30AB\u30EB\u30D1\u30B9\u3001git \u30BD\u30FC\u30B9\u3001URL\u3001\u793E\u5185\u30EC\u30B8\u30B9\u30C8\u30EA\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u306F\u9664\u5916\u3068\u3057\u3066\u8868\u793A\u3057\u307E\u3059\u3002",
   "dep002.scope": "\u9078\u3093\u3060\u30D1\u30C3\u30B1\u30FC\u30B8\u3060\u3051\u3092 OSV(osv.dev)\u306B\u7167\u4F1A\u3057\u3001\u30A8\u30B3\u30B7\u30B9\u30C6\u30E0\u30FB\u540D\u524D\u30FB\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3060\u3051\u3092\u9001\u308A\u307E\u3059\u3002",
   "dep001.unpinned": '"{name}" \u306B\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u304C\u306A\u3044\u305F\u3081\u78BA\u8A8D\u3067\u304D\u307E\u305B\u3093\u3002',
   "dep001.unpinned.fix": '"{name}" \u3092\u4F7F\u7528\u4E2D\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306B == \u3067\u56FA\u5B9A\u3059\u308B\u304B\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u4F5C\u6210\u3057\u3066\u304F\u3060\u3055\u3044\u3002',
   "dep.verify": "\u540C\u3058\u691C\u67FB\u3092\u518D\u5B9F\u884C\u3057\u3001{path}:{line} \u304C\u8868\u793A\u3055\u308C\u306A\u304F\u306A\u3063\u305F\u3053\u3068\u3092\u78BA\u8A8D\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
-  "dep.reason.noLockfile": "package-lock.json \u3084 requirements*.txt \u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "dep.reason.noLockfile": "DEP-001 \u304C\u8AAD\u3081\u308B\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB(\u307E\u305F\u306F requirements*.txt)\u304C\u898B\u3064\u304B\u308A\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
   "dep002.reason.noConsent": "OSV \u306E\u7167\u4F1A\u306F\u5B9F\u884C\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u30D1\u30C3\u30B1\u30FC\u30B8\u3092\u9078\u3073\u3001\u9001\u4FE1\u306B\u540C\u610F\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "dep002.reason.partial": "\u4E00\u90E8\u306E OSV \u7D50\u679C\u3092\u8AAD\u307F\u53D6\u308C\u307E\u305B\u3093\u3067\u3057\u305F(\u30AA\u30D5\u30E9\u30A4\u30F3\u3001\u4E0A\u9650\u3001\u8FFD\u52A0\u30DA\u30FC\u30B8)\u3002",
   "dep002.vuln": "{name}@{version}({ecosystem})\u306F {advisory} \u306E\u5F71\u97FF\u3092\u53D7\u3051\u307E\u3059\u3002{summary}",
@@ -10956,6 +13537,8 @@ var zhT = {
   "rule.OPS-001": "CI \u4E0E\u53EF\u590D\u73B0\u7684\u5B89\u88C5",
   "rule.OPS-002": "\u6D4B\u8BD5",
   "rule.OPS-003": "Dockerfile \u8BBE\u7F6E",
+  "rule.OPS-004": "\u793A\u4F8B env \u6587\u4EF6\u4E2D\u7684\u73AF\u5883\u53D8\u91CF",
+  "rule.OPS-005": "\u7B14\u8BB0\u672C\u8FD0\u884C\u987A\u5E8F\u4E0E\u5DF2\u4FDD\u5B58\u7684\u9519\u8BEF",
   "report.project": "\u6574\u4E2A\u9879\u76EE",
   "ops001.scope": "\u67E5\u627E CI \u914D\u7F6E\uFF08GitHub Actions\u3001GitLab CI\u3001CircleCI\u3001Azure Pipelines\u3001Jenkins\u3001Bitbucket\u3001Travis\u3001Buildkite\u3001Cloud Build\uFF09\uFF0C\u4EE5\u53CA\u6839\u76EE\u5F55 package.json \u65C1\u7684\u9501\u6587\u4EF6\u3002",
   "ops001.noCi": "\u672A\u627E\u5230 CI \u914D\u7F6E\u3002",
@@ -10978,16 +13561,26 @@ var zhT = {
   "ops003.addUrl.fix": "\u5728 RUN \u6B65\u9AA4\u4E2D\u7528 curl \u6216 wget \u4E0B\u8F7D\u5E76\u6821\u9A8C\u6821\u9A8C\u548C\uFF1B\u672C\u5730\u6587\u4EF6\u8BF7\u7528 COPY\u3002",
   "ops003.noIgnore": "{path} \u6CA1\u6709\u5BF9\u5E94\u7684 .dockerignore\u3002",
   "ops003.noIgnore.fix": "\u6DFB\u52A0 .dockerignore\uFF0C\u6392\u9664 .git\u3001node_modules\u3001.env \u548C\u6784\u5EFA\u4EA7\u7269\uFF0C\u907F\u514D\u5B83\u4EEC\u8FDB\u5165\u955C\u50CF\u3002",
+  "ops004.scope": "\u5B58\u5728\u793A\u4F8B env \u6587\u4EF6\uFF08.env.example\u3001.env.sample \u7B49\uFF09\u65F6\uFF0C\u68C0\u67E5\u4EE3\u7801\u4EE5\u5B57\u7B26\u4E32\u5B57\u9762\u91CF\u8BFB\u53D6\u7684\u73AF\u5883\u53D8\u91CF\uFF08process.env\u3001import.meta.env\u3001os.getenv\u3001os.Getenv\u3001ENV\u3001getenv\u3001env::var\u3001System.getenv\u3001Environment.GetEnvironmentVariable\uFF09\u662F\u5426\u5217\u5728\u8BE5\u6587\u4EF6\u6216\u540C\u7EA7\u3001\u4E0A\u7EA7\u6587\u4EF6\u5939\u7684 env \u6587\u4EF6\u4E2D\u3002\u4E0D\u68C0\u67E5\u6D4B\u8BD5\u6587\u4EF6\u3001\u901A\u8FC7\u53D8\u91CF\u4F20\u5165\u540D\u79F0\u7684\u8BFB\u53D6\uFF0C\u4EE5\u53CA\u7531\u8FD0\u884C\u73AF\u5883\u3001CI \u6216\u6258\u7BA1\u5E73\u53F0\u8BBE\u7F6E\u7684\u540D\u79F0\u3002",
+  "ops004.undocumented": "\u4EE3\u7801\u8BFB\u53D6 {name}\uFF0C\u4F46 {example} \u4E2D\u6CA1\u6709\u5217\u51FA\u3002",
+  "ops004.undocumented.fix": "\u5728 {example} \u4E2D\u6DFB\u52A0 {name}= \u4EE5\u53CA\u793A\u4F8B\u503C\u548C\u7B80\u77ED\u8BF4\u660E\uFF0C\u8BA9\u65B0\u914D\u7F6E\u7684\u4EBA\u77E5\u9053\u8981\u8BBE\u7F6E\u5B83\u3002",
   "ops.verify": "\u518D\u6B21\u8FD0\u884C\u76F8\u540C\u7684\u68C0\u67E5\uFF0C\u786E\u8BA4\u6B64\u9879\u4E0D\u518D\u51FA\u73B0\u3002",
   "ops.reason.listIncomplete": "\u6587\u4EF6\u5217\u8868\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u786E\u8BA4\u7F3A\u5931\u7684\u6587\u4EF6\u3002",
   "ops.reason.noDocker": "\u672A\u627E\u5230 Dockerfile\u3002",
+  "ops.reason.noEnvExample": "\u672A\u627E\u5230\u793A\u4F8B env \u6587\u4EF6\uFF08.env.example \u7B49\uFF09\u3002",
+  "ops005.scope": "\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684 Jupyter \u7B14\u8BB0\u672C\uFF08.ipynb\uFF09\u4E2D\u6BCF\u4E2A\u4EE3\u7801\u5355\u5143\u7684\u6267\u884C\u7F16\u53F7\u548C\u8F93\u51FA\u3002\u68C0\u67E5\u4EE3\u7801\u5355\u5143\u662F\u5426\u6309\u987A\u5E8F\u6267\u884C\uFF08\u7F16\u53F7\u4E0D\u56DE\u9000\uFF1B\u91CD\u65B0\u8FD0\u884C\u5355\u5143\u9020\u6210\u7684\u8DF3\u53F7\u6CA1\u6709\u95EE\u9898\uFF09\uFF0C\u4EE5\u53CA\u662F\u5426\u4FDD\u5B58\u4E86\u9519\u8BEF\u8F93\u51FA\u3002\u4E0D\u8FD0\u884C\u4EFB\u4F55\u5185\u5BB9\uFF1B\u5DF2\u6E05\u9664\u8F93\u51FA\u7684\u7B14\u8BB0\u672C\u89C6\u4E3A\u901A\u8FC7\u3002\u5E26\u6709 raises-exception \u6807\u7B7E\u7684\u5355\u5143\u4E2D\u7684\u9519\u8BEF\u89C6\u4E3A\u9884\u671F\u3002\u4E0D\u68C0\u67E5 .ipynb_checkpoints \u4E2D\u7684\u81EA\u52A8\u4FDD\u5B58\u526F\u672C\u3002",
+  "ops005.outOfOrder": "\u7B14\u8BB0\u672C\u6CA1\u6709\u4ECE\u4E0A\u5230\u4E0B\u4F9D\u6B21\u8FD0\u884C\uFF1A\u5355\u5143 {cell} \u4EE5 [{count}] \u8FD0\u884C\uFF0C\u800C\u5B83\u4E0A\u65B9\u7684\u5355\u5143\u5DF2\u7ECF\u4EE5 [{previous}] \u8FD0\u884C\u8FC7\u3002",
+  "ops005.outOfOrder.fix": "\u91CD\u542F\u5185\u6838\u5E76\u8FD0\u884C\u5168\u90E8\u5355\u5143\u540E\u518D\u4FDD\u5B58\uFF0C\u4F7F\u4FDD\u5B58\u7684\u7ED3\u679C\u6765\u81EA\u6309\u987A\u5E8F\u8FD0\u884C\u3002\u5982\u679C\u8FD0\u884C\u5931\u8D25\uFF0C\u8BF4\u660E\u7B14\u8BB0\u672C\u4F9D\u8D56\u4E8E\u4E71\u5E8F\u8FD0\u884C\u7684\u5355\u5143\u3002",
+  "ops005.errorOutput": "\u7B14\u8BB0\u672C\u4FDD\u5B58\u65F6\u5355\u5143 {cell} \u4E2D\u7559\u6709\u9519\u8BEF\u8F93\u51FA\uFF08{ename}\uFF09\u3002",
+  "ops005.errorOutput.fix": "\u4FEE\u590D\u8BE5\u5355\u5143\u5E76\u4ECE\u5934\u91CD\u65B0\u8FD0\u884C\u7B14\u8BB0\u672C\uFF1B\u5982\u679C\u9519\u8BEF\u662F\u9884\u671F\u7684\uFF0C\u8BF7\u5728\u63D0\u4EA4\u524D\u6E05\u9664\u8F93\u51FA\uFF08\u4F8B\u5982\u4F7F\u7528 nbstripout\uFF09\u3002",
+  "ops.reason.noNotebook": "\u672A\u627E\u5230\u542B\u6709\u4EE3\u7801\u5355\u5143\u7684 Jupyter \u7B14\u8BB0\u672C\uFF08.ipynb\uFF09\u3002",
   "ops.reason.noCode": "\u672A\u627E\u5230\u6E90\u4EE3\u7801\u6216\u5305\u6E05\u5355\uFF0C\u56E0\u6B64\u4E0D\u9002\u7528 CI \u548C\u6D4B\u8BD5\u68C0\u67E5\u3002",
   "rule.ARC-001": "\u5FAA\u73AF\u5F15\u7528",
   "rule.ARC-002": "\u5931\u6548\u7684\u76F8\u5BF9\u8DEF\u5F84\u5BFC\u5165",
-  "arc001.scope": "\u8BFB\u53D6 JS/TS/Vue/Svelte \u6587\u4EF6\u4E2D\u7684\u9759\u6001\u5BFC\u5165\uFF08import/export from\u3001\u526F\u4F5C\u7528 import\u3001require\uFF09\u3002\u5FFD\u7565\u4EC5\u7C7B\u578B\u5BFC\u5165\u548C\u52A8\u6001\u5BFC\u5165\uFF0C\u4E0D\u89E3\u6790\u5305\u540D\u548C\u8DEF\u5F84\u522B\u540D\u3002",
+  "arc001.scope": "\u8BFB\u53D6 JS/TS/Vue/Svelte/Astro \u6587\u4EF6\uFF08Astro \u4E3A frontmatter \u548C Astro \u6253\u5305\u7684 <script>\uFF09\u4E2D\u7684\u9759\u6001\u5BFC\u5165\uFF08import/export from\u3001\u526F\u4F5C\u7528 import\u3001require\uFF09\u3002\u4EC5\u7C7B\u578B\u5BFC\u5165\u3001\u52A8\u6001\u5BFC\u5165\u548C\u5E26\u67E5\u8BE2\u7684\u5BFC\u5165\uFF08?raw\u3001?url\uFF09\u4E0D\u8BA1\u5165\u52A0\u8F7D\u987A\u5E8F\u3002\u89E3\u6790 tsconfig/jsconfig \u7684\u8DEF\u5F84\u522B\u540D\uFF08paths\u3001baseUrl\uFF09\u548C\u4ED3\u5E93\u5185\u5DE5\u4F5C\u533A\u5305\uFF08pnpm-workspace.yaml\u3001package.json workspaces\uFF09\u7684\u5BFC\u5165\uFF0C\u4E0D\u89E3\u6790\u5176\u4ED6\u5305\u540D\u548C\u4EC5\u5728\u6253\u5305\u5DE5\u5177\u914D\u7F6E\u4E2D\u7684\u522B\u540D\u3002",
   "arc001.cycle": "{count} \u4E2A\u6587\u4EF6\u76F8\u4E92\u5BFC\u5165\u5F62\u6210\u5FAA\u73AF\uFF1A{cycle}",
   "arc001.fix": "\u628A\u516C\u5171\u90E8\u5206\u79FB\u5230\u4E00\u4E2A\u5355\u72EC\u7684\u6A21\u5757\uFF0C\u8BA9\u8FD9 {count} \u4E2A\u6587\u4EF6\u90FD\u5BFC\u5165\u5B83\uFF0C\u6216\u8005\u53CD\u8F6C\u5176\u4E2D\u4E00\u4E2A\u5BFC\u5165\uFF0C\u4EE5\u6253\u7834\u5FAA\u73AF\u3002",
-  "arc002.scope": "\u5C06\u76F8\u5BF9\u8DEF\u5F84\u5BFC\u5165\uFF08./\u3001../\uFF09\u4E0E\u9879\u76EE\u6587\u4EF6\u5217\u8868\u6BD4\u5BF9\uFF0C\u4E5F\u4F1A\u5C1D\u8BD5\u5E38\u89C1\u6269\u5C55\u540D\u548C index \u6587\u4EF6\u3002",
+  "arc002.scope": "\u5C06\u76F8\u5BF9\u8DEF\u5F84\u5BFC\u5165\uFF08./\u3001../\uFF09\u548C tsconfig/jsconfig \u8DEF\u5F84\u522B\u540D\u4E0E\u9879\u76EE\u6587\u4EF6\u5217\u8868\u6BD4\u5BF9\uFF0C\u4E5F\u4F1A\u5C1D\u8BD5\u5E38\u89C1\u6269\u5C55\u540D\u548C index \u6587\u4EF6\u3002\u4EC5\u7C7B\u578B\u5BFC\u5165\u548C\u8DEF\u5F84\u4E3A\u5B57\u7B26\u4E32\u5B57\u9762\u91CF\u7684 import() \u4E5F\u4F1A\u68C0\u67E5\u3002\u5DE5\u4F5C\u533A\u5305\u7684\u5BFC\u5165\u4E0D\u4F1A\u62A5\u544A\u4E3A\u635F\u574F\u3002",
   "arc002.missing": '\u5BFC\u5165 "{spec}" \u5728\u9879\u76EE\u4E2D\u627E\u4E0D\u5230\u5BF9\u5E94\u6587\u4EF6\u3002',
   "arc002.fix": '\u4FEE\u6B63 "{spec}" \u7684\u8DEF\u5F84\u6216\u8865\u4E0A\u7F3A\u5931\u7684\u6587\u4EF6\u3002\u5982\u679C\u8BE5\u6587\u4EF6\u5728\u6784\u5EFA\u65F6\u751F\u6210\uFF0C\u53EF\u4EE5\u5FFD\u7565\u3002',
   "arc002.unverified.partialListing": "\u6587\u4EF6\u5217\u8868\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6B64\u5BFC\u5165\u3002",
@@ -10999,7 +13592,9 @@ var zhT = {
   "arc.reason.capped": "\u53EA\u5217\u51FA\u524D 50 \u4E2A\u7ED3\u679C\u3002",
   "arc.reason.listIncomplete": "\u6587\u4EF6\u5217\u8868\u4E0D\u5B8C\u6574\uFF0C\u90E8\u5206\u5BFC\u5165\u65E0\u6CD5\u786E\u8BA4\u3002",
   "rule.DUP-001": "\u91CD\u590D\u4EE3\u7801\u5757",
-  "dup001.scope": "\u53BB\u6389\u9996\u5C3E\u7A7A\u767D\u540E\u9010\u884C\u6BD4\u8F83\u6E90\u6587\u4EF6\uFF08JS/TS\u3001Python\u3001Go\u3001Rust\u3001Java\u3001Kotlin\u3001C#\u3001PHP\u3001Ruby\u3001Swift\uFF09\uFF0C\u8DF3\u8FC7\u7A7A\u884C\u3001\u6CE8\u91CA\u548C\u53EA\u6709\u62EC\u53F7\u7684\u884C\u3002\u8FDE\u7EED 6 \u884C\u4EE5\u4E0A\u7684\u6709\u6548\u4EE3\u7801\u89C6\u4E3A\u4E00\u4E2A\u5757\u3002\u4E0D\u6BD4\u8F83 import\u3001using\u3001package\u3001namespace \u884C\u548C enum \u6210\u5458\u5217\u8868\uFF0C\u91CD\u53E0\u7684\u91CD\u590D\u53EA\u663E\u793A\u4E00\u6B21\u3002",
+  "dup001.scope": "\u53BB\u6389\u9996\u5C3E\u7A7A\u767D\u540E\u9010\u884C\u6BD4\u8F83\u6E90\u6587\u4EF6\uFF08\u652F\u6301\u77E9\u9635\u4E2D\u7684 38 \u79CD\u8BED\u8A00\uFF1AJS/TS\u3001Python \u53CA Jupyter \u7B14\u8BB0\u672C\u7684\u4EE3\u7801\u5355\u5143\u3001Java\u3001Kotlin\u3001C#\u3001Go\u3001Rust\u3001PHP\u3001Ruby\u3001Swift\u3001C/C++\u3001Dart\u3001Scala\u3001SQL\u3001Shell \u811A\u672C\u7B49\uFF09\uFF0C\u8DF3\u8FC7\u7A7A\u884C\u3001\u6309\u5404\u8BED\u8A00\u8BED\u6CD5\u8BC6\u522B\u7684\u6CE8\u91CA\uFF0C\u4EE5\u53CA\u53EA\u6709\u62EC\u53F7\u6216\u5173\u952E\u5B57\u7684\u884C\u3002\u8FDE\u7EED 6 \u884C\u4EE5\u4E0A\u7684\u6709\u6548\u4EE3\u7801\u89C6\u4E3A\u4E00\u4E2A\u5757\u3002\u4E0D\u6BD4\u8F83 import\u3001using\u3001package\u3001namespace \u884C\u548C enum \u6210\u5458\u5217\u8868\uFF0C\u91CD\u53E0\u7684\u91CD\u590D\u53EA\u663E\u793A\u4E00\u6B21\u3002",
+  "dup001.unverified.notebook.language": "\u6B64\u7B14\u8BB0\u672C\u7684\u5185\u6838\u6216\u8BED\u8A00\u4E0D\u662F Python\uFF0C\u56E0\u6B64\u672A\u6BD4\u8F83\u5176\u5355\u5143\u3002",
+  "dup001.unverified.notebook.unreadable": "\u65E0\u6CD5\u5C06\u6B64\u6587\u4EF6\u8BFB\u53D6\u4E3A Jupyter \u7B14\u8BB0\u672C\uFF08\u4E0D\u662F\u6709\u6548\u7684\u7B14\u8BB0\u672C JSON\uFF09\uFF0C\u56E0\u6B64\u672A\u6BD4\u8F83\u3002",
   "dup001.block": "{lines} \u884C\u6709\u6548\u4EE3\u7801\uFF08\u7B2C {range} \u884C\uFF09\u5728 {copies} \u5904\u91CD\u590D\u3002",
   "dup001.blockOverlap": "{lines} \u884C\u6709\u6548\u4EE3\u7801\uFF08\u7B2C {range} \u884C\uFF09\u5728 {copies} \u5904\u5168\u90E8\u6216\u90E8\u5206\u91CD\u590D\u3002\u91CD\u53E0\u7684\u91CD\u590D\u53EA\u663E\u793A\u4E00\u6B21\u3002",
   "dup001.fix": "\u628A\u516C\u5171\u4EE3\u7801\u63D0\u53D6\u5230\u4E00\u4E2A\u51FD\u6570\u6216\u6A21\u5757\u4E2D\uFF0C\u5728\u8FD9 {copies} \u5904\u8C03\u7528\u3002",
@@ -11012,7 +13607,18 @@ var zhT = {
   "agt002.scope": "\u6BD4\u8F83\u6307\u4EE4\u6587\u4EF6\u4E2D\u4EE5\u82F1\u8BED\u3001\u97E9\u8BED\u3001\u65E5\u8BED\u6216\u4E2D\u6587\u660E\u786E\u5199\u51FA\u7684\u5305\u7BA1\u7406\u5668\uFF08npm\u3001pnpm\u3001yarn\u3001bun\uFF09\u3001\u7F29\u8FDB\uFF08\u7A7A\u683C\u3001\u5236\u8868\u7B26\uFF09\u548C Node.js \u7248\u672C\u89C4\u5219\u3002\u5426\u5B9A\u53E5\uFF08\u201C\u4E0D\u8981\u4F7F\u7528 npm\u201D\uFF09\u4E0D\u7B97\u89C4\u5219\uFF1B\u53EA\u9002\u7528\u4E8E\u67D0\u4E2A\u73AF\u5883\u6216\u76EE\u5F55\u7684\u89C4\u5219\u53EA\u4E0E\u540C\u4E00\u73AF\u5883\u6216\u76EE\u5F55\u7684\u89C4\u5219\u6BD4\u8F83\uFF1B\u5728\u6240\u5199\u8303\u56F4\u5185\u7684\u7248\u672C\u89C6\u4E3A\u4E00\u81F4\u3002\u7ED3\u679C\u662F\u5F85\u590D\u6838\u7684\u5019\u9009\u3002",
   "agt.verify": "\u518D\u6B21\u8FD0\u884C\u76F8\u540C\u7684\u68C0\u67E5\uFF0C\u786E\u8BA4 {path}:{line} \u4E0D\u518D\u51FA\u73B0\u3002",
   "rule.DOC-001": "\u6587\u6863\u4E0E\u9879\u76EE\u4E0D\u4E00\u81F4",
+  "rule.DOC-002": "\u6587\u6863\u4E2D\u7684 API \u8DEF\u5F84\u4E0E\u8DEF\u7531",
   "doc001.scope": "\u628A\u6307\u4EE4\u6587\u4EF6\u548C README \u4E2D\u7684\u547D\u4EE4\u4E0E\u8DEF\u5F84\u540C\u9879\u76EE\u6BD4\u5BF9\uFF1A\u5305\u7BA1\u7406\u5668\u4E0E\u9501\u6587\u4EF6\u3001npm/pnpm/yarn \u811A\u672C\u4E0E package.json\u3001\u4EE3\u7801\u6807\u8BB0\u4E2D\u7684\u6587\u4EF6\u8DEF\u5F84\u4E0E\u6587\u4EF6\u5217\u8868\u3001Docker \u547D\u4EE4\u4E0E Dockerfile \u548C compose \u6587\u4EF6\u3002\u53EA\u62A5\u544A\u786E\u5B9A\u7684\u60C5\u51B5\uFF0C\u8DF3\u8FC7\u793A\u4F8B\u548C\u6761\u4EF6\u53E5\u3002",
+  "doc002.scope": '\u628A\u6307\u4EE4\u6587\u4EF6\u548C README \u7684\u4EE3\u7801\u6807\u8BB0\u4E0E\u4EE3\u7801\u5757\u4E2D\u7684 API \u8DEF\u5F84\uFF08"GET /api/x"\u3001\u53D1\u5F80 localhost \u7684 curl\uFF09\u4E0E\u4EE3\u7801\u58F0\u660E\u7684\u8DEF\u7531\u6BD4\u5BF9\u3002\u8BFB\u53D6\u57FA\u4E8E\u6587\u4EF6\u7684\u8DEF\u7531\uFF08Next.js\u3001SvelteKit\u3001Nuxt\u3001Astro\uFF09\u3001Express/Fastify/Hono/Koa \u8C03\u7528\u3001FastAPI/Flask/Django\u3001Spring\u3001NestJS\u3001Go \u8DEF\u7531\u5668\u548C Laravel\u3002\u5176\u4ED6\u6587\u4EF6\u6DFB\u52A0\u7684\u524D\u7F00\u65E0\u6CD5\u5F97\u77E5\uFF0C\u56E0\u6B64\u4EE3\u7801\u4E2D\u58F0\u660E\u7684\u8DEF\u7531\u53EA\u8981\u4E0E\u8DEF\u5F84\u672B\u5C3E\u4E00\u81F4\u5373\u89C6\u4E3A\u5339\u914D\u3002\u5B58\u5728\u7531\u53D8\u91CF\u6784\u6210\u7684\u8DEF\u7531\uFF0C\u6216\u4F7F\u7528\u672C\u89C4\u5219\u4E0D\u8BFB\u53D6\u7684\u8DEF\u7531\u65B9\u5F0F\u65F6\uFF0C\u4E0D\u4F5C\u5224\u65AD\u3002',
+  "doc002.missing": "\u6587\u6863\u4E2D\u6709 {method} {path}\uFF0C\u4F46\u4EE3\u7801\u4E2D\u6CA1\u6709\u5339\u914D\u7684\u8DEF\u7531\u3002",
+  "doc002.missing.fix": "\u628A\u6587\u6863\u6539\u4E3A\u5F53\u524D\u8DEF\u7531\uFF0C\u6216\u786E\u8BA4\u8BE5\u8DEF\u7531\u662F\u5426\u88AB\u5220\u9664\u6216\u6539\u540D\u3002",
+  "doc002.method": "\u6587\u6863\u4E2D\u6709 {method} {path}\uFF0C\u4F46\u5339\u914D\u7684\u8DEF\u7531\u53EA\u63A5\u53D7 {methods}\u3002",
+  "doc002.method.fix": "\u4FEE\u6B63\u6587\u6863\u4E2D\u7684 HTTP \u65B9\u6CD5\uFF0C\u6216\u4E3A\u8DEF\u7531\u6DFB\u52A0\u8BE5\u65B9\u6CD5\u3002",
+  "doc002.verify": "\u518D\u6B21\u8FD0\u884C\u540C\u4E00\u68C0\u67E5\uFF0C\u786E\u8BA4\u8BE5\u9879\u5DF2\u6D88\u5931\u3002",
+  "doc002.reason.noClaims": "\u6307\u4EE4\u6587\u4EF6\u548C README \u4E2D\u6CA1\u6709 API \u8DEF\u5F84\u3002",
+  "doc002.reason.listIncomplete": "\u6587\u4EF6\u5217\u8868\u4E0D\u5B8C\u6574\uFF0C\u65E0\u6CD5\u786E\u8BA4\u7F3A\u5C11\u7684\u8DEF\u7531\u3002",
+  "doc002.reason.noRoutes": "\u5728\u4EE3\u7801\u4E2D\u672A\u627E\u5230\u672C\u89C4\u5219\u80FD\u8BFB\u53D6\u7684\u8DEF\u7531\u3002",
+  "doc002.reason.dynamic": "\u5B58\u5728\u7531\u53D8\u91CF\u6784\u6210\u6216\u4EE5\u672C\u89C4\u5219\u4E0D\u8BFB\u53D6\u7684\u65B9\u5F0F\u58F0\u660E\u7684\u8DEF\u7531\uFF0C\u65E0\u6CD5\u786E\u8BA4\u7F3A\u5C11\u7684\u8DEF\u7531\u3002",
   "doc001.reason.none": "\u6CA1\u6709\u627E\u5230\u6307\u4EE4\u6587\u4EF6\u6216 README\u3002",
   "doc001.pm": "\u547D\u4EE4\u4F7F\u7528 {used}\uFF0C\u4F46\u9879\u76EE\u53EA\u6709 {expected} \u7684\u9501\u6587\u4EF6\uFF08{lockfile}\uFF09\u3002",
   "doc001.pm.fix": "\u628A\u547D\u4EE4\u6539\u6210 {expected} \u7684\u5199\u6CD5\uFF1B\u5982\u679C\u9879\u76EE\u5DF2\u6539\u7528 {used}\uFF0C\u8BF7\u5220\u9664 {lockfile}\u3002",
@@ -11045,12 +13651,12 @@ var zhT = {
   "agt002.fix": "\u786E\u5B9A\u4E00\u6761 {topic} \u89C4\u5219\uFF0C\u53EA\u5728\u4E00\u4E2A\u5171\u4EAB\u6587\u4EF6\u4E2D\u4FDD\u7559\uFF0C\u5220\u9664\u5176\u4ED6\u5199\u6CD5\u3002",
   "rule.DEP-001": "\u4F9D\u8D56\u7248\u672C\u56FA\u5B9A",
   "rule.DEP-002": "\u5DF2\u77E5\u6F0F\u6D1E\uFF08OSV\uFF09",
-  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6 npm package-lock.json\u3001pnpm-lock.yaml \u548C Python requirements*.txt \u4E2D\u7684\u786E\u5207\u7248\u672C\u3002\u7248\u672C\u8303\u56F4\u3001\u672C\u5730\u8DEF\u5F84\u548C URL \u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
+  "dep001.scope": "\u5728\u672C\u673A\u8BFB\u53D6\u9501\u6587\u4EF6\u4E2D\u7684\u786E\u5207\u7248\u672C\uFF1Anpm\u3001pnpm\u3001Yarn\u3001Bun\u3001Poetry\u3001uv\u3001PDM\u3001Pipenv\u3001Cargo\u3001Composer\u3001Bundler\u3001NuGet\u3001Dart Pub\u3001Go\uFF08go.mod \u7684 require \u7248\u672C\uFF09\u3001Gradle\u3001Mix\uFF0C\u4EE5\u53CA Python requirements*.txt\u3002\u7248\u672C\u8303\u56F4\u3001\u5DE5\u4F5C\u533A\u5305\u3001\u672C\u5730\u8DEF\u5F84\u3001git \u6765\u6E90\u3001URL \u548C\u79C1\u6709\u4ED3\u5E93\u4E2D\u7684\u5305\u4F1A\u5217\u4E3A\u6392\u9664\u9879\u3002",
   "dep002.scope": "\u53EA\u628A\u4F60\u9009\u62E9\u7684\u5305\u53D1\u9001\u5230 OSV\uFF08osv.dev\uFF09\u67E5\u8BE2\uFF0C\u4EC5\u5305\u542B\u751F\u6001\u7CFB\u7EDF\u3001\u540D\u79F0\u548C\u786E\u5207\u7248\u672C\u3002",
   "dep001.unpinned": '"{name}" \u6CA1\u6709\u786E\u5207\u7248\u672C\uFF0C\u65E0\u6CD5\u68C0\u67E5\u3002',
   "dep001.unpinned.fix": '\u7528 == \u5C06 "{name}" \u56FA\u5B9A\u5230\u5B9E\u9645\u4F7F\u7528\u7684\u7248\u672C\uFF0C\u6216\u751F\u6210\u9501\u6587\u4EF6\u3002',
   "dep.verify": "\u518D\u6B21\u8FD0\u884C\u76F8\u540C\u7684\u68C0\u67E5\uFF0C\u786E\u8BA4 {path}:{line} \u4E0D\u518D\u51FA\u73B0\u3002",
-  "dep.reason.noLockfile": "\u672A\u627E\u5230 package-lock.json \u6216 requirements*.txt\u3002",
+  "dep.reason.noLockfile": "\u672A\u627E\u5230 DEP-001 \u53EF\u8BFB\u53D6\u7684\u9501\u6587\u4EF6\uFF08\u6216 requirements*.txt\uFF09\u3002",
   "dep002.reason.noConsent": "\u5C1A\u672A\u8FD0\u884C OSV \u67E5\u8BE2\u3002\u8BF7\u9009\u62E9\u5305\u5E76\u540C\u610F\u53D1\u9001\u3002",
   "dep002.reason.partial": "\u90E8\u5206 OSV \u7ED3\u679C\u65E0\u6CD5\u8BFB\u53D6\uFF08\u79BB\u7EBF\u3001\u9650\u989D\u6216\u8FD8\u6709\u66F4\u591A\u9875\uFF09\u3002",
   "dep002.vuln": "{name}@{version}\uFF08{ecosystem}\uFF09\u53D7 {advisory} \u5F71\u54CD\u3002{summary}",
@@ -11171,7 +13777,8 @@ var enC = {
   "cli.links.title": "Links the edit broke (they resolved in the original):",
   "cli.docs.removed": "{path} (removed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}",
   "cli.docs.changed": "{path} (changed): {units} units, kept {kept}, probably the same {estimated}, review {review}, possible losses {missing}",
-  "cli.notInspected": "Not inspected: {excluded} files ({reasons}); references not confirmed: {unverified}. Findings cover only what was read."
+  "cli.notInspected": "Not inspected: {excluded} files ({reasons}); references not confirmed: {unverified}. Findings cover only what was read.",
+  "cli.ignoredDirectories": "Folders skipped by ignore files ({count}): {names}. Files in them are not counted."
 };
 var koC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \uD30C\uC77C {listed}\uAC1C \uC911 {read}\uAC1C \uC77D\uC74C \xB7 {seconds}\uCD08",
@@ -11243,7 +13850,8 @@ var koC = {
   "cli.links.title": "\uC218\uC815\uC73C\uB85C \uAE68\uC9C4 \uB9C1\uD06C(\uC6D0\uBCF8\uC5D0\uC11C\uB294 \uC5F4\uB838\uB358 \uB9C1\uD06C):",
   "cli.docs.removed": "{path}(\uC0AD\uC81C): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}",
   "cli.docs.changed": "{path}(\uBCC0\uACBD): \uB2E8\uC704 {units}\uAC1C, \uBCF4\uC874 {kept}, \uAC19\uC544 \uBCF4\uC784 {estimated}, \uAC80\uD1A0 {review}, \uC0AC\uB77C\uC84C\uC744 \uC218 \uC788\uC74C {missing}",
-  "cli.notInspected": "\uAC80\uC0AC\uD558\uC9C0 \uC54A\uC74C: \uD30C\uC77C {excluded}\uAC1C({reasons}), \uD655\uC778\uD558\uC9C0 \uBABB\uD55C \uCC38\uC870 {unverified}\uAC1C. \uBC1C\uACAC \uC218\uB294 \uC77D\uC740 \uBC94\uC704\uC5D0\uB9CC \uD574\uB2F9\uD569\uB2C8\uB2E4."
+  "cli.notInspected": "\uAC80\uC0AC\uD558\uC9C0 \uC54A\uC74C: \uD30C\uC77C {excluded}\uAC1C({reasons}), \uD655\uC778\uD558\uC9C0 \uBABB\uD55C \uCC38\uC870 {unverified}\uAC1C. \uBC1C\uACAC \uC218\uB294 \uC77D\uC740 \uBC94\uC704\uC5D0\uB9CC \uD574\uB2F9\uD569\uB2C8\uB2E4.",
+  "cli.ignoredDirectories": "\uBB34\uC2DC \uD30C\uC77C\uB85C \uAC74\uB108\uB6F4 \uD3F4\uB354 {count}\uAC1C({names}). \uC548\uC758 \uD30C\uC77C\uC740 \uC9D1\uACC4\uC5D0 \uC5C6\uC2B5\uB2C8\uB2E4."
 };
 var jaC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 {listed} \u4EF6\u4E2D {read} \u4EF6\u306E\u30D5\u30A1\u30A4\u30EB\u3092\u8AAD\u307F\u8FBC\u307F \xB7 {seconds} \u79D2",
@@ -11315,7 +13923,8 @@ var jaC = {
   "cli.links.title": "\u4FEE\u6B63\u3067\u58CA\u308C\u305F\u30EA\u30F3\u30AF(\u5143\u306E\u7248\u3067\u306F\u958B\u3051\u305F\u3082\u306E):",
   "cli.docs.removed": "{path}(\u524A\u9664): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}",
   "cli.docs.changed": "{path}(\u5909\u66F4): \u5358\u4F4D {units} \u4EF6\u3001\u4FDD\u6301 {kept}\u3001\u540C\u3058\u306B\u898B\u3048\u308B {estimated}\u3001\u78BA\u8A8D {review}\u3001\u5931\u308F\u308C\u305F\u53EF\u80FD\u6027 {missing}",
-  "cli.notInspected": "\u691C\u67FB\u3057\u3066\u3044\u306A\u3044: \u30D5\u30A1\u30A4\u30EB {excluded} \u4EF6({reasons})\u3001\u78BA\u8A8D\u3067\u304D\u306A\u304B\u3063\u305F\u53C2\u7167 {unverified} \u4EF6\u3002\u691C\u51FA\u6570\u306F\u8AAD\u307F\u8FBC\u3093\u3060\u7BC4\u56F2\u3060\u3051\u306E\u3082\u306E\u3067\u3059\u3002"
+  "cli.notInspected": "\u691C\u67FB\u3057\u3066\u3044\u306A\u3044: \u30D5\u30A1\u30A4\u30EB {excluded} \u4EF6({reasons})\u3001\u78BA\u8A8D\u3067\u304D\u306A\u304B\u3063\u305F\u53C2\u7167 {unverified} \u4EF6\u3002\u691C\u51FA\u6570\u306F\u8AAD\u307F\u8FBC\u3093\u3060\u7BC4\u56F2\u3060\u3051\u306E\u3082\u306E\u3067\u3059\u3002",
+  "cli.ignoredDirectories": "\u7121\u8996\u30D5\u30A1\u30A4\u30EB\u3067\u98DB\u3070\u3057\u305F\u30D5\u30A9\u30EB\u30C0\u30FC {count} \u4EF6({names})\u3002\u4E2D\u306E\u30D5\u30A1\u30A4\u30EB\u306F\u96C6\u8A08\u306B\u542B\u307E\u308C\u307E\u305B\u3093\u3002"
 };
 var zhC = {
   "cli.header": "RepoRefit \xB7 {tool} \xB7 \u5DF2\u8BFB\u53D6 {listed} \u4E2A\u6587\u4EF6\u4E2D\u7684 {read} \u4E2A \xB7 {seconds} \u79D2",
@@ -11387,7 +13996,106 @@ var zhC = {
   "cli.links.title": "\u8FD9\u6B21\u4FEE\u6539\u5F04\u574F\u7684\u94FE\u63A5\uFF08\u5728\u539F\u7248\u4E2D\u53EF\u4EE5\u6253\u5F00\uFF09\uFF1A",
   "cli.docs.removed": "{path}\uFF08\u5220\u9664\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}",
   "cli.docs.changed": "{path}\uFF08\u4FEE\u6539\uFF09\uFF1A\u5355\u5143 {units} \u4E2A\uFF0C\u4FDD\u7559 {kept}\uFF0C\u770B\u4F3C\u76F8\u540C {estimated}\uFF0C\u590D\u6838 {review}\uFF0C\u53EF\u80FD\u4E22\u5931 {missing}",
-  "cli.notInspected": "\u672A\u68C0\u67E5\uFF1A\u6587\u4EF6 {excluded} \u4E2A\uFF08{reasons}\uFF09\uFF0C\u65E0\u6CD5\u786E\u8BA4\u7684\u5F15\u7528 {unverified} \u4E2A\u3002\u53D1\u73B0\u6570\u53EA\u9488\u5BF9\u5DF2\u8BFB\u53D6\u7684\u8303\u56F4\u3002"
+  "cli.notInspected": "\u672A\u68C0\u67E5\uFF1A\u6587\u4EF6 {excluded} \u4E2A\uFF08{reasons}\uFF09\uFF0C\u65E0\u6CD5\u786E\u8BA4\u7684\u5F15\u7528 {unverified} \u4E2A\u3002\u53D1\u73B0\u6570\u53EA\u9488\u5BF9\u5DF2\u8BFB\u53D6\u7684\u8303\u56F4\u3002",
+  "cli.ignoredDirectories": "\u56E0\u5FFD\u7565\u6587\u4EF6\u8DF3\u8FC7\u7684\u6587\u4EF6\u5939 {count} \u4E2A\uFF08{names}\uFF09\uFF0C\u5176\u4E2D\u6587\u4EF6\u4E0D\u8BA1\u5165\u7EDF\u8BA1\u3002"
+};
+
+// ../core/src/i18n/messages-stack.ts
+var enS = {
+  "stack.title": "Detected stack",
+  "stack.note": 'Detected from file names and manifests; RepoRefit never runs project code. "Checks" lists the language-specific checks that apply to the language, each proven by tests (support matrix; measured accuracy is reported separately). Common text checks such as secrets run on every UTF-8 text file and are not listed; detection alone is not support.',
+  "stack.languages": "Languages",
+  "stack.packageManagers": "Package managers",
+  "stack.frameworks": "Frameworks and platforms",
+  "stack.databases": "Databases",
+  "stack.infrastructure": "Infrastructure",
+  "stack.ci": "CI/CD",
+  "stack.modules": "Modules",
+  "stack.files": "{count} files",
+  "stack.filesCol": "Files",
+  "stack.checks": "Checks",
+  "stack.detectedOnly": "detected only (common checks only)",
+  "stack.detectedOnlyCount": "{count} files are in languages without language-specific checks yet; only common checks such as secrets apply to them, and only to the files that were read.",
+  "stack.noLockfile": "no lockfile",
+  "stack.exact": "exact versions read (DEP-001)",
+  "stack.more": "and {count} more",
+  "stack.none": "No language or package manager detected.",
+  "stack.matrix": "Support matrix",
+  "cap.secrets": "secrets",
+  "cap.duplicates": "duplicate code",
+  "cap.imports": "imports and cycles"
+};
+var koS = {
+  "stack.title": "\uAC10\uC9C0\uD55C \uAE30\uC220 \uC2A4\uD0DD",
+  "stack.note": '\uD30C\uC77C \uC774\uB984\uACFC \uB9E4\uB2C8\uD398\uC2A4\uD2B8\uB85C \uAC10\uC9C0\uD588\uACE0, \uD504\uB85C\uC81D\uD2B8 \uCF54\uB4DC\uB294 \uC2E4\uD589\uD558\uC9C0 \uC54A\uC544\uC694. "\uAC80\uC0AC"\uB294 \uADF8 \uC5B8\uC5B4\uC5D0 \uC801\uC6A9\uB418\uB294 \uC5B8\uC5B4\uBCC4 \uAC80\uC0AC\uB9CC \uBCF4\uC5EC \uC8FC\uACE0, \uAC01 \uAC80\uC0AC\uB294 \uC2DC\uD5D8\uC73C\uB85C \uD655\uC778\uD588\uC5B4\uC694(\uC9C0\uC6D0 \uB9E4\uD2B8\uB9AD\uC2A4. \uCE21\uC815\uD55C \uC815\uD655\uB3C4\uB294 \uB530\uB85C \uACF5\uAC1C\uD574\uC694). \uBBFC\uAC10\uC815\uBCF4\uCC98\uB7FC \uBAA8\uB4E0 UTF-8 \uD14D\uC2A4\uD2B8 \uD30C\uC77C\uC5D0 \uB3C4\uB294 \uACF5\uD1B5 \uAC80\uC0AC\uB294 \uC801\uC9C0 \uC54A\uC544\uC694. \uAC10\uC9C0\uB9CC \uB41C \uAC83\uC740 \uC9C0\uC6D0\uC774 \uC544\uB2C8\uC5D0\uC694.',
+  "stack.languages": "\uC5B8\uC5B4",
+  "stack.packageManagers": "\uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790",
+  "stack.frameworks": "\uD504\uB808\uC784\uC6CC\uD06C\xB7\uD50C\uB7AB\uD3FC",
+  "stack.databases": "\uB370\uC774\uD130\uBCA0\uC774\uC2A4",
+  "stack.infrastructure": "\uC778\uD504\uB77C",
+  "stack.ci": "CI/CD",
+  "stack.modules": "\uBAA8\uB4C8",
+  "stack.files": "\uD30C\uC77C {count}\uAC1C",
+  "stack.filesCol": "\uD30C\uC77C",
+  "stack.checks": "\uAC80\uC0AC",
+  "stack.detectedOnly": "\uAC10\uC9C0\uB9CC \uD568(\uACF5\uD1B5 \uAC80\uC0AC\uB9CC)",
+  "stack.detectedOnlyCount": "\uD30C\uC77C {count}\uAC1C\uB294 \uC544\uC9C1 \uC5B8\uC5B4\uBCC4 \uAC80\uC0AC\uAC00 \uC5C6\uB294 \uC5B8\uC5B4\uC608\uC694. \uC77D\uC740 \uD30C\uC77C\uC5D0\uB9CC \uBBFC\uAC10\uC815\uBCF4 \uAC19\uC740 \uACF5\uD1B5 \uAC80\uC0AC\uAC00 \uC801\uC6A9\uB3FC\uC694.",
+  "stack.noLockfile": "\uC7A0\uAE08 \uD30C\uC77C \uC5C6\uC74C",
+  "stack.exact": "\uC815\uD655\uD55C \uBC84\uC804 \uC77D\uC74C(DEP-001)",
+  "stack.more": "\uC678 {count}\uAC1C",
+  "stack.none": "\uAC10\uC9C0\uD55C \uC5B8\uC5B4\uB098 \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uAC00 \uC5C6\uC5B4\uC694.",
+  "stack.matrix": "\uC9C0\uC6D0 \uB9E4\uD2B8\uB9AD\uC2A4",
+  "cap.secrets": "\uBBFC\uAC10\uC815\uBCF4",
+  "cap.duplicates": "\uC911\uBCF5 \uCF54\uB4DC",
+  "cap.imports": "import\xB7\uC21C\uD658 \uCC38\uC870"
+};
+var jaS = {
+  "stack.title": "\u691C\u51FA\u3057\u305F\u6280\u8853\u30B9\u30BF\u30C3\u30AF",
+  "stack.note": "\u30D5\u30A1\u30A4\u30EB\u540D\u3068\u30DE\u30CB\u30D5\u30A7\u30B9\u30C8\u304B\u3089\u691C\u51FA\u3057\u307E\u3057\u305F\u3002\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306E\u30B3\u30FC\u30C9\u306F\u5B9F\u884C\u3057\u307E\u305B\u3093\u3002\u300C\u30C1\u30A7\u30C3\u30AF\u300D\u306F\u305D\u306E\u8A00\u8A9E\u306B\u9069\u7528\u3055\u308C\u308B\u8A00\u8A9E\u5225\u30C1\u30A7\u30C3\u30AF\u3060\u3051\u3092\u793A\u3057\u307E\u3059\u3002\u3069\u308C\u3082\u30C6\u30B9\u30C8\u3067\u78BA\u8A8D\u6E08\u307F\u3067\u3059(\u30B5\u30DD\u30FC\u30C8\u30DE\u30C8\u30EA\u30AF\u30B9\u3002\u6E2C\u5B9A\u3057\u305F\u7CBE\u5EA6\u306F\u5225\u306B\u516C\u958B\u3057\u307E\u3059)\u3002\u6A5F\u5BC6\u60C5\u5831\u306E\u3088\u3046\u306B\u3059\u3079\u3066\u306E UTF-8 \u30C6\u30AD\u30B9\u30C8\u30D5\u30A1\u30A4\u30EB\u3067\u52D5\u304F\u5171\u901A\u30C1\u30A7\u30C3\u30AF\u306F\u8F09\u305B\u3066\u3044\u307E\u305B\u3093\u3002\u691C\u51FA\u3060\u3051\u3067\u306F\u30B5\u30DD\u30FC\u30C8\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002",
+  "stack.languages": "\u8A00\u8A9E",
+  "stack.packageManagers": "\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC",
+  "stack.frameworks": "\u30D5\u30EC\u30FC\u30E0\u30EF\u30FC\u30AF\u30FB\u30D7\u30E9\u30C3\u30C8\u30D5\u30A9\u30FC\u30E0",
+  "stack.databases": "\u30C7\u30FC\u30BF\u30D9\u30FC\u30B9",
+  "stack.infrastructure": "\u30A4\u30F3\u30D5\u30E9",
+  "stack.ci": "CI/CD",
+  "stack.modules": "\u30E2\u30B8\u30E5\u30FC\u30EB",
+  "stack.files": "{count} \u30D5\u30A1\u30A4\u30EB",
+  "stack.filesCol": "\u30D5\u30A1\u30A4\u30EB",
+  "stack.checks": "\u30C1\u30A7\u30C3\u30AF",
+  "stack.detectedOnly": "\u691C\u51FA\u306E\u307F(\u5171\u901A\u30C1\u30A7\u30C3\u30AF\u306E\u307F)",
+  "stack.detectedOnlyCount": "{count} \u30D5\u30A1\u30A4\u30EB\u306F\u8A00\u8A9E\u5225\u30C1\u30A7\u30C3\u30AF\u304C\u307E\u3060\u306A\u3044\u8A00\u8A9E\u3067\u3059\u3002\u8AAD\u307F\u53D6\u308C\u305F\u30D5\u30A1\u30A4\u30EB\u306B\u3060\u3051\u3001\u6A5F\u5BC6\u60C5\u5831\u306A\u3069\u306E\u5171\u901A\u30C1\u30A7\u30C3\u30AF\u304C\u9069\u7528\u3055\u308C\u307E\u3059\u3002",
+  "stack.noLockfile": "\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u306A\u3057",
+  "stack.exact": "\u6B63\u78BA\u306A\u30D0\u30FC\u30B8\u30E7\u30F3\u3092\u8AAD\u307F\u53D6\u308A(DEP-001)",
+  "stack.more": "\u307B\u304B {count} \u4EF6",
+  "stack.none": "\u8A00\u8A9E\u3084\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u306F\u691C\u51FA\u3055\u308C\u307E\u305B\u3093\u3067\u3057\u305F\u3002",
+  "stack.matrix": "\u30B5\u30DD\u30FC\u30C8\u30DE\u30C8\u30EA\u30AF\u30B9",
+  "cap.secrets": "\u6A5F\u5BC6\u60C5\u5831",
+  "cap.duplicates": "\u91CD\u8907\u30B3\u30FC\u30C9",
+  "cap.imports": "import \u3068\u5FAA\u74B0\u53C2\u7167"
+};
+var zhS = {
+  "stack.title": "\u68C0\u6D4B\u5230\u7684\u6280\u672F\u6808",
+  "stack.note": "\u6839\u636E\u6587\u4EF6\u540D\u548C\u6E05\u5355\u6587\u4EF6\u68C0\u6D4B,\u4E0D\u4F1A\u8FD0\u884C\u9879\u76EE\u4EE3\u7801\u3002\u201C\u68C0\u67E5\u201D\u53EA\u5217\u51FA\u9002\u7528\u4E8E\u8BE5\u8BED\u8A00\u3001\u5E76\u7ECF\u6D4B\u8BD5\u786E\u8BA4\u7684\u8BED\u8A00\u4E13\u7528\u68C0\u67E5\uFF08\u6D4B\u5F97\u7684\u51C6\u786E\u7387\u53E6\u884C\u516C\u5E03\uFF09(\u652F\u6301\u77E9\u9635)\u3002\u654F\u611F\u4FE1\u606F\u7B49\u5BF9\u6240\u6709 UTF-8 \u6587\u672C\u6587\u4EF6\u8FD0\u884C\u7684\u901A\u7528\u68C0\u67E5\u4E0D\u5728\u6B64\u5217;\u4EC5\u88AB\u68C0\u6D4B\u5230\u4E0D\u7B49\u4E8E\u652F\u6301\u3002",
+  "stack.languages": "\u8BED\u8A00",
+  "stack.packageManagers": "\u5305\u7BA1\u7406\u5668",
+  "stack.frameworks": "\u6846\u67B6\u548C\u5E73\u53F0",
+  "stack.databases": "\u6570\u636E\u5E93",
+  "stack.infrastructure": "\u57FA\u7840\u8BBE\u65BD",
+  "stack.ci": "CI/CD",
+  "stack.modules": "\u6A21\u5757",
+  "stack.files": "{count} \u4E2A\u6587\u4EF6",
+  "stack.filesCol": "\u6587\u4EF6",
+  "stack.checks": "\u68C0\u67E5",
+  "stack.detectedOnly": "\u4EC5\u68C0\u6D4B(\u53EA\u6709\u901A\u7528\u68C0\u67E5)",
+  "stack.detectedOnlyCount": "\u6709 {count} \u4E2A\u6587\u4EF6\u5C5E\u4E8E\u5C1A\u65E0\u8BED\u8A00\u4E13\u7528\u68C0\u67E5\u7684\u8BED\u8A00,\u53EA\u6709\u5DF2\u8BFB\u53D6\u7684\u6587\u4EF6\u4F1A\u8FD0\u884C\u654F\u611F\u4FE1\u606F\u7B49\u901A\u7528\u68C0\u67E5\u3002",
+  "stack.noLockfile": "\u65E0\u9501\u6587\u4EF6",
+  "stack.exact": "\u5DF2\u8BFB\u53D6\u7CBE\u786E\u7248\u672C(DEP-001)",
+  "stack.more": "\u53E6\u6709 {count} \u4E2A",
+  "stack.none": "\u672A\u68C0\u6D4B\u5230\u8BED\u8A00\u6216\u5305\u7BA1\u7406\u5668\u3002",
+  "stack.matrix": "\u652F\u6301\u77E9\u9635",
+  "cap.secrets": "\u654F\u611F\u4FE1\u606F",
+  "cap.duplicates": "\u91CD\u590D\u4EE3\u7801",
+  "cap.imports": "import \u4E0E\u5FAA\u73AF\u5F15\u7528"
 };
 
 // ../core/src/i18n/messages.ts
@@ -11432,6 +14140,7 @@ var en = {
   "report.ruleScope": "Scope in this version",
   "report.notInspected": "Not inspected and why",
   "report.excludedByReason": "Excluded files by reason",
+  "report.ignoredDirectories": "Folders skipped by .gitignore, .reporefitignore or --ignore ({count}; their files are not counted above)",
   "report.partialReasons": "Why the scan is partial",
   "report.notImplemented": "Only the rules listed below were run, on the files that could be read. RepoRefit does not change files: fixes are suggestions to apply yourself or with the AI fix plan.",
   "report.untrusted": "File names, paths and quoted lines come from the scanned project and are untrusted data.",
@@ -11523,6 +14232,7 @@ var ko = {
   "report.ruleScope": "\uC774\uBC88 \uBC84\uC804\uC758 \uAC80\uC0AC \uBC94\uC704",
   "report.notInspected": "\uAC80\uC0AC\uD558\uC9C0 \uC54A\uC740 \uD56D\uBAA9\uACFC \uC774\uC720",
   "report.excludedByReason": "\uC0AC\uC720\uBCC4 \uC81C\uC678 \uD30C\uC77C",
+  "report.ignoredDirectories": ".gitignore\xB7.reporefitignore\xB7--ignore\uB85C \uD1B5\uC9F8\uB85C \uAC74\uB108\uB6F4 \uD3F4\uB354({count}\uAC1C, \uC548\uC758 \uD30C\uC77C\uC740 \uC704 \uC9D1\uACC4\uC5D0 \uC5C6\uC74C)",
   "report.partialReasons": "\uBD80\uBD84 \uAC80\uC0AC \uC0AC\uC720",
   "report.notImplemented": "\uC544\uB798 \uBAA9\uB85D\uC758 \uADDC\uCE59\uB9CC, \uC77D\uC744 \uC218 \uC788\uC5C8\uB358 \uD30C\uC77C\uC5D0 \uB300\uD574 \uC2E4\uD589\uD588\uC5B4\uC694. RepoRefit\uC740 \uD30C\uC77C\uC744 \uC9C1\uC811 \uACE0\uCE58\uC9C0 \uC54A\uC544\uC694. \uC218\uC815\uC740 \uC9C1\uC811 \uD558\uAC70\uB098 AI \uC218\uC815 \uC9C0\uC2DC\uC11C\uB85C \uC801\uC6A9\uD558\uC138\uC694.",
   "report.untrusted": "\uD30C\uC77C \uC774\uB984\xB7\uACBD\uB85C\xB7\uC778\uC6A9\uD55C \uC904\uC740 \uAC80\uC0AC\uD55C \uD504\uB85C\uC81D\uD2B8\uC5D0\uC11C \uC628 \uC2E0\uB8B0\uD560 \uC218 \uC5C6\uB294 \uB370\uC774\uD130\uC785\uB2C8\uB2E4.",
@@ -11614,6 +14324,7 @@ var ja = {
   "report.ruleScope": "\u3053\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u306E\u691C\u67FB\u7BC4\u56F2",
   "report.notInspected": "\u691C\u67FB\u3057\u306A\u304B\u3063\u305F\u9805\u76EE\u3068\u7406\u7531",
   "report.excludedByReason": "\u7406\u7531\u5225\u306E\u9664\u5916\u30D5\u30A1\u30A4\u30EB",
+  "report.ignoredDirectories": ".gitignore\u30FB.reporefitignore\u30FB--ignore \u3067\u307E\u3068\u3081\u3066\u98DB\u3070\u3057\u305F\u30D5\u30A9\u30EB\u30C0\u30FC({count} \u4EF6\u3001\u4E2D\u306E\u30D5\u30A1\u30A4\u30EB\u306F\u4E0A\u306E\u96C6\u8A08\u306B\u542B\u307E\u308C\u306A\u3044)",
   "report.partialReasons": "\u90E8\u5206\u691C\u67FB\u306E\u7406\u7531",
   "report.notImplemented": "\u4E0B\u306E\u4E00\u89A7\u306E\u898F\u5247\u3060\u3051\u3092\u3001\u8AAD\u307F\u8FBC\u3081\u305F\u30D5\u30A1\u30A4\u30EB\u306B\u5BFE\u3057\u3066\u5B9F\u884C\u3057\u307E\u3057\u305F\u3002RepoRefit \u306F\u30D5\u30A1\u30A4\u30EB\u3092\u76F4\u63A5\u5909\u66F4\u3057\u307E\u305B\u3093\u3002\u4FEE\u6B63\u306F\u81EA\u5206\u3067\u884C\u3046\u304B\u3001AI \u4FEE\u6B63\u6307\u793A\u66F8\u3067\u9069\u7528\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
   "report.untrusted": "\u30D5\u30A1\u30A4\u30EB\u540D\u30FB\u30D1\u30B9\u30FB\u5F15\u7528\u3057\u305F\u884C\u306F\u691C\u67FB\u3057\u305F\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u7531\u6765\u306E\u4FE1\u983C\u3067\u304D\u306A\u3044\u30C7\u30FC\u30BF\u3067\u3059\u3002",
@@ -11705,6 +14416,7 @@ var zhHans = {
   "report.ruleScope": "\u672C\u7248\u672C\u7684\u68C0\u67E5\u8303\u56F4",
   "report.notInspected": "\u672A\u68C0\u67E5\u7684\u9879\u76EE\u53CA\u539F\u56E0",
   "report.excludedByReason": "\u6309\u539F\u56E0\u6392\u9664\u7684\u6587\u4EF6",
+  "report.ignoredDirectories": "\u56E0 .gitignore\u3001.reporefitignore \u6216 --ignore \u6574\u4F53\u8DF3\u8FC7\u7684\u6587\u4EF6\u5939\uFF08{count} \u4E2A\uFF0C\u5176\u4E2D\u6587\u4EF6\u4E0D\u8BA1\u5165\u4E0A\u65B9\u7EDF\u8BA1\uFF09",
   "report.partialReasons": "\u90E8\u5206\u68C0\u67E5\u7684\u539F\u56E0",
   "report.notImplemented": "\u53EA\u5BF9\u80FD\u8BFB\u53D6\u7684\u6587\u4EF6\u8FD0\u884C\u4E86\u4E0B\u9762\u5217\u51FA\u7684\u89C4\u5219\u3002RepoRefit \u4E0D\u4F1A\u76F4\u63A5\u4FEE\u6539\u6587\u4EF6\uFF1A\u4FEE\u590D\u9700\u8981\u4F60\u81EA\u5DF1\u5B8C\u6210\uFF0C\u6216\u501F\u52A9 AI \u4FEE\u590D\u6307\u4EE4\u3002",
   "report.untrusted": "\u6587\u4EF6\u540D\u3001\u8DEF\u5F84\u548C\u5F15\u7528\u7684\u884C\u6765\u81EA\u88AB\u68C0\u67E5\u7684\u9879\u76EE,\u5C5E\u4E8E\u4E0D\u53EF\u4FE1\u6570\u636E\u3002",
@@ -11756,10 +14468,10 @@ var zhHans = {
   "exclusion.not-supported-yet": "\u6682\u4E0D\u652F\u6301"
 };
 var CATALOGS = {
-  en: { ...en, ...en2, ...enT, ...enC },
-  ko: { ...ko, ...ko2, ...koT, ...koC },
-  ja: { ...ja, ...ja2, ...jaT, ...jaC },
-  "zh-Hans": { ...zhHans, ...zh2, ...zhT, ...zhC }
+  en: { ...en, ...en2, ...enT, ...enC, ...enS },
+  ko: { ...ko, ...ko2, ...koT, ...koC, ...koS },
+  ja: { ...ja, ...ja2, ...jaT, ...jaC, ...jaS },
+  "zh-Hans": { ...zhHans, ...zh2, ...zhT, ...zhC, ...zhS }
 };
 function t(locale, key, params = {}) {
   const template = CATALOGS[locale][key] ?? CATALOGS.en[key] ?? key;
@@ -11841,15 +14553,15 @@ function msg(locale, key, params) {
 }
 function findingBlock(locale, f, n) {
   const where3 = f.location.line ? `${f.location.path}:${f.location.line}` : f.location.path === "." ? t(locale, "report.project") : f.location.path;
-  const lines = [
+  const lines2 = [
     `### ${n}. ${code(where3)} \xB7 ${f.ruleId} \xB7 ${t(locale, `severity.${f.severity}`)}`,
     "",
     msg(locale, f.messageKey, f.params),
     ""
   ];
-  if (f.params.target !== void 0 && f.params.target !== "") lines.push(`- ${t(locale, "report.target")}: ${code(String(f.params.target))}`);
-  if (f.params.resolved !== void 0) lines.push(`- ${t(locale, "report.resolved")}: ${code(String(f.params.resolved))}`);
-  lines.push(
+  if (f.params.target !== void 0 && f.params.target !== "") lines2.push(`- ${t(locale, "report.target")}: ${code(String(f.params.target))}`);
+  if (f.params.resolved !== void 0) lines2.push(`- ${t(locale, "report.resolved")}: ${code(String(f.params.resolved))}`);
+  lines2.push(
     `- ${t(locale, "report.fix")}: ${msg(locale, f.recommendation.messageKey, f.recommendation.params)}`,
     `- ${t(locale, "report.verify")}: ${msg(locale, f.verification.messageKey, f.verification.params)}`,
     ...f.related && f.related.length > 0 ? [`- ${t(locale, "report.related")}: ${f.related.map((r) => code(`${r.path}:${r.line}`)).join(", ")}`] : [],
@@ -11861,7 +14573,32 @@ function findingBlock(locale, f, n) {
     fenced(f.evidence),
     ""
   );
-  return lines.join("\n");
+  return lines2.join("\n");
+}
+function renderStackSection(report, locale) {
+  const s = report.metrics.stack;
+  if (!s) return [];
+  const out = [`## ${t(locale, "stack.title")}`, "", t(locale, "stack.note"), ""];
+  if (s.languages.length === 0 && s.packageManagers.length === 0) return [...out, t(locale, "stack.none"), ""];
+  if (s.languages.length) {
+    out.push(`| ${t(locale, "stack.languages")} | ${t(locale, "stack.filesCol")} | ${t(locale, "stack.checks")} |`, "|---|---:|---|");
+    for (const l of s.languages) out.push(`| ${l.name} | ${l.files} | ${l.checks.length ? l.checks.map((c) => t(locale, `cap.${c}`)).join(", ") : PROGRAM_GROUPS.has(l.group) ? t(locale, "stack.detectedOnly") : "\u2013"} |`);
+    out.push("");
+  }
+  const names = (items) => items.map((i) => `${i.name} (${i.evidence.map(code).join(", ")})`).join("; ");
+  if (s.packageManagers.length)
+    out.push(
+      `- ${t(locale, "stack.packageManagers")}: ${s.packageManagers.map((p) => `${p.name} (${p.evidence.map(code).join(", ")}${p.exactVersions ? `; ${t(locale, "stack.exact")}` : p.lockfiles === 0 ? `; ${t(locale, "stack.noLockfile")}` : ""})`).join("; ")}`
+    );
+  for (const [key, items] of [["stack.frameworks", s.frameworks], ["stack.databases", s.databases], ["stack.infrastructure", s.infrastructure], ["stack.ci", s.ci]])
+    if (items.length) out.push(`- ${t(locale, key)}: ${names(items)}`);
+  if (s.modulesTotal > 1) {
+    const more = s.modulesTotal - s.modules.length;
+    out.push(`- ${t(locale, "stack.modules")} (${s.modulesTotal}): ${s.modules.map((m) => `${code(m.path)} ${m.managers.join("+")}`).join(", ")}${more > 0 ? ` ${t(locale, "stack.more", { count: more })}` : ""}`);
+  }
+  if (s.detectedOnly > 0) out.push(`- ${t(locale, "stack.detectedOnlyCount", { count: s.detectedOnly })}`);
+  out.push("");
+  return out;
 }
 function renderAiSection(report, locale) {
   const m = report.metrics.tokens;
@@ -11943,6 +14680,7 @@ function renderMarkdownReport(report, locale) {
     }
     out.push("");
   }
+  out.push(...renderStackSection(report, locale));
   out.push(...renderAiSection(report, locale));
   out.push(`## ${t(locale, "report.rules")}`, "");
   out.push(`| ${t(locale, "report.rule")} | ${t(locale, "report.status")} | ${t(locale, "report.eligible")} | ${t(locale, "report.inspectedCol")} | ${t(locale, "report.ruleScope")} |`);
@@ -11956,7 +14694,13 @@ function renderMarkdownReport(report, locale) {
   const ex = Object.entries(c.excludedByReason);
   if (ex.length > 0) {
     out.push(`${t(locale, "report.excludedByReason")}:`, "");
-    for (const [reason, count] of ex.sort(([a], [b]) => a < b ? -1 : 1)) out.push(`- ${t(locale, `exclusion.${reason}`)}: ${count}`);
+    for (const [reason, count2] of ex.sort(([a], [b]) => a < b ? -1 : 1)) out.push(`- ${t(locale, `exclusion.${reason}`)}: ${count2}`);
+    out.push("");
+  }
+  if (c.ignoredDirectories?.length) {
+    out.push(`${t(locale, "report.ignoredDirectories", { count: c.ignoredDirectories.length })}:`, "");
+    for (const d of c.ignoredDirectories.slice(0, 20)) out.push(`- \`${d}/\``);
+    if (c.ignoredDirectories.length > 20) out.push(`- \u2026 (+${c.ignoredDirectories.length - 20})`);
     out.push("");
   }
   if (c.reasons.length > 0) {
@@ -12118,7 +14862,7 @@ function extractRuleUnits(doc) {
   const tree = parseTree(doc.text);
   const headings = [];
   const slice = (n) => n.position && n.position.start.offset !== void 0 && n.position.end.offset !== void 0 ? doc.text.slice(n.position.start.offset, n.position.end.offset) : "";
-  const add = (raw, line) => {
+  const add2 = (raw, line) => {
     const exact = unify(raw);
     if (!exact) return;
     units.push({
@@ -12143,16 +14887,16 @@ function extractRuleUnits(doc) {
       return;
     }
     if (node2.type === "paragraph") {
-      const lines = slice(node2).split(/\r?\n/);
-      if (lines.length > 1 && lines.every((l) => l.trim().startsWith("|"))) {
-        lines.forEach((l, i) => {
-          if (!/^\s*\|?[\s:|-]+\|?\s*$/.test(l)) add(l, line + i);
+      const lines2 = slice(node2).split(/\r?\n/);
+      if (lines2.length > 1 && lines2.every((l) => l.trim().startsWith("|"))) {
+        lines2.forEach((l, i) => {
+          if (!/^\s*\|?[\s:|-]+\|?\s*$/.test(l)) add2(l, line + i);
         });
         return;
       }
-      return add(lines.join("\n"), line);
+      return add2(lines2.join("\n"), line);
     }
-    if (node2.type === "tableRow") return add(slice(node2), line);
+    if (node2.type === "tableRow") return add2(slice(node2), line);
     if (node2.type === "code" || node2.type === "html" || node2.type === "thematicBreak" || node2.type === "yaml") return;
     for (const child of node2.children ?? []) visit(child);
   };
@@ -12246,9 +14990,9 @@ function comparePreservation(platform, workdir, before, after) {
       items.push({ ...base2, grade: "missing", reason: null, after: null });
     }
   }
-  const count = (units) => units.reduce((m, u) => m.set(u.normalized, (m.get(u.normalized) ?? 0) + 1), /* @__PURE__ */ new Map());
-  const nb = count(beforeUnits);
-  const na = count(afterIn);
+  const count2 = (units) => units.reduce((m, u) => m.set(u.normalized, (m.get(u.normalized) ?? 0) + 1), /* @__PURE__ */ new Map());
+  const nb = count2(beforeUnits);
+  const na = count2(afterIn);
   let removedDuplicates = 0;
   for (const [n, c] of nb) {
     const a = na.get(n) ?? 0;
@@ -12327,7 +15071,7 @@ function compareDocuments(before, after) {
 // ../core/src/compare.ts
 function compareRuns(a, b, folder2 = "") {
   const ids = [...new Set([...a.report.rules, ...b.report.rules].map((r) => r.ruleId))].filter((id) => id !== "INV-001");
-  const count = (r, id) => r.rules.find((x) => x.ruleId === id)?.findings.length ?? 0;
+  const count2 = (r, id) => r.rules.find((x) => x.ruleId === id)?.findings.length ?? 0;
   const total = (r) => r.rules.reduce((n, x) => n + x.findings.length, 0);
   const agents = (r) => (r.metrics.tokens?.active ?? []).filter((c) => c.files.length > 0).map((c) => c.platform);
   const seen = /* @__PURE__ */ new Set([...agents(a.report), ...agents(b.report)]);
@@ -12340,7 +15084,7 @@ function compareRuns(a, b, folder2 = "") {
   const side = (s) => ({ docs: s.report.metrics.tokens?.docs ?? [], texts: s.texts, partial: s.report.coverage.partial });
   const preservation = PLATFORMS.filter((p) => agents(a.report).includes(p)).map((p) => comparePreservation(p, folder2, side(a), side(b))).filter((r) => r.units > 0);
   return {
-    rules: ids.map((ruleId) => ({ ruleId, before: count(a.report, ruleId), after: count(b.report, ruleId) })),
+    rules: ids.map((ruleId) => ({ ruleId, before: count2(a.report, ruleId), after: count2(b.report, ruleId) })),
     findings: { before: total(a.report), after: total(b.report) },
     tokens,
     preservation,
@@ -12367,10 +15111,10 @@ var TOOLS = [
   { id: "secrets", status: "live", rules: ["SEC-001", "SEC-002"], milestone: "M3", category: "security" },
   { id: "dependencies", status: "live", rules: ["DEP-001", "DEP-002"], milestone: "M3 (OSV with consent)", category: "security" },
   { id: "mcp", status: "live", rules: ["MCP-001", "MCP-002"], milestone: "M3", category: "ai-context" },
-  { id: "agent-rules", status: "live", rules: ["AI-001", "AI-004", "AGT-001", "AGT-002", "DOC-001"], milestone: "P1", category: "ai-context" },
+  { id: "agent-rules", status: "live", rules: ["AI-001", "AI-004", "AGT-001", "AGT-002", "DOC-001", "DOC-002"], milestone: "P1", category: "ai-context" },
   { id: "duplicates", status: "live", rules: ["DUP-001"], milestone: "P1", category: "code-quality" },
   { id: "architecture", status: "live", rules: ["ARC-001", "ARC-002"], milestone: "P1", category: "architecture" },
-  { id: "deploy", status: "live", rules: ["OPS-001", "OPS-002", "OPS-003"], milestone: "P1", category: "deploy" }
+  { id: "deploy", status: "live", rules: ["OPS-001", "OPS-002", "OPS-003", "OPS-004", "OPS-005"], milestone: "P1", category: "deploy" }
 ];
 var ALL_TOOLS = "all";
 function toolById(id) {
@@ -12423,14 +15167,14 @@ function badgeSvg(label, message, color) {
 
 // src/run.ts
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join as join3, resolve } from "node:path";
+import { basename, join as join5, resolve } from "node:path";
 var SKIP_DIRS = /* @__PURE__ */ new Set([".git", ".hg", ".svn", "node_modules", ".pnpm-store", ".yarn", ".next", ".nuxt", ".turbo", ".cache", ".venv", "venv", "__pycache__", "target", ".gradle"]);
 function listFolder(root, opts) {
   const abs = resolve(root);
   const top = basename(abs) || "project";
   const read = (name) => {
     try {
-      return readFileSync(join3(abs, name), "utf8");
+      return readFileSync(join5(abs, name), "utf8");
     } catch {
       return "";
     }
@@ -12450,7 +15194,7 @@ function listFolder(root, opts) {
         out.truncated = true;
         return;
       }
-      const full = join3(dir, name);
+      const full = join5(dir, name);
       const path = rel ? `${rel}/${name}` : name;
       let st;
       try {
@@ -12534,7 +15278,7 @@ function shouldFail(r, failOn) {
 }
 
 // src/version.ts
-var VERSION = "0.4.3";
+var VERSION = "0.5.0";
 
 // src/mcp.ts
 import { createInterface } from "node:readline";
@@ -12552,14 +15296,14 @@ function tokenChangeText(c, locale) {
 }
 function renderCompare(c, tool2, locale) {
   const L = (key, params = {}) => t(locale, `cli.${key}`, params);
-  const lines = [L("compare.title", { tool: tool2 }), "", `${L("compare.rule").padEnd(9)} ${L("compare.before").padStart(6)}  ${L("compare.after").padStart(5)}`];
-  for (const r of c.rules) lines.push(`${r.ruleId.padEnd(9)} ${String(r.before).padStart(6)}  ${String(r.after).padStart(5)}`);
-  lines.push(`${L("compare.total").padEnd(9)} ${String(c.findings.before).padStart(6)}  ${String(c.findings.after).padStart(5)}`, "");
-  lines.push(L("compare.tokens"));
-  if (c.tokens.length === 0) lines.push(`  ${L("compare.noAgents")}`);
-  for (const x of c.tokens) lines.push(`  ${tokenChangeText(x, locale) ?? L("compare.notComparable", { agent: t(locale, `platform.${x.platform}`) })}`);
-  lines.push(`  ${L("compare.limits")}`, "", L("keep.title"), `  ${L("keep.scope")}`);
-  if (c.preservation.length === 0) lines.push(`  ${L("keep.none")}`);
+  const lines2 = [L("compare.title", { tool: tool2 }), "", `${L("compare.rule").padEnd(9)} ${L("compare.before").padStart(6)}  ${L("compare.after").padStart(5)}`];
+  for (const r of c.rules) lines2.push(`${r.ruleId.padEnd(9)} ${String(r.before).padStart(6)}  ${String(r.after).padStart(5)}`);
+  lines2.push(`${L("compare.total").padEnd(9)} ${String(c.findings.before).padStart(6)}  ${String(c.findings.after).padStart(5)}`, "");
+  lines2.push(L("compare.tokens"));
+  if (c.tokens.length === 0) lines2.push(`  ${L("compare.noAgents")}`);
+  for (const x of c.tokens) lines2.push(`  ${tokenChangeText(x, locale) ?? L("compare.notComparable", { agent: t(locale, `platform.${x.platform}`) })}`);
+  lines2.push(`  ${L("compare.limits")}`, "", L("keep.title"), `  ${L("keep.scope")}`);
+  if (c.preservation.length === 0) lines2.push(`  ${L("keep.none")}`);
   const item = (i) => {
     const where3 = i.after ? ` -> ${i.after.path}:${i.after.line}` : "";
     const reason = i.reason ? ` (${L(`keep.reason.${i.reason}`)})` : "";
@@ -12568,7 +15312,7 @@ function renderCompare(c, tool2, locale) {
   const unchecked = (n) => n.codeBlocks + n.html + n.images + n.documents > 0;
   for (const r of c.preservation) {
     const verdict = r.verdict === "unknown" ? L("keep.verdict.unknown", { reasons: r.unknownReasons.map((x) => L(`keep.unknown.${x}`)).join(", ") }) : L(`keep.verdict.${r.verdict}`);
-    lines.push(
+    lines2.push(
       `  ${L("keep.line", {
         agent: t(locale, `platform.${r.platform}`),
         units: r.units,
@@ -12584,30 +15328,30 @@ function renderCompare(c, tool2, locale) {
         verdict
       })}`
     );
-    for (const i of r.items.slice(0, 10)) lines.push(item(i));
-    if (r.items.length > 10) lines.push(`    ${L("keep.more", { count: r.items.length - 10 })}`);
-    if (unchecked(r.notVerified)) lines.push(`    ${L("keep.notVerified", { code: r.notVerified.codeBlocks, html: r.notVerified.html, images: r.notVerified.images })}`);
+    for (const i of r.items.slice(0, 10)) lines2.push(item(i));
+    if (r.items.length > 10) lines2.push(`    ${L("keep.more", { count: r.items.length - 10 })}`);
+    if (unchecked(r.notVerified)) lines2.push(`    ${L("keep.notVerified", { code: r.notVerified.codeBlocks, html: r.notVerified.html, images: r.notVerified.images })}`);
   }
   const d = c.documents;
-  lines.push("", L("docs.title"));
-  if (d.verdict === "none") lines.push(`  ${L("docs.none", { documents: d.documents })}`);
+  lines2.push("", L("docs.title"));
+  if (d.verdict === "none") lines2.push(`  ${L("docs.none", { documents: d.documents })}`);
   else {
-    lines.push(
+    lines2.push(
       `  ${L("docs.line", { removed: d.removed, changed: d.changed, documents: d.documents, units: d.units, kept: d.kept, estimated: d.estimated, review: d.review, fixed: d.fixedChanged, missing: d.missing, verdict: L(`docs.verdict.${d.verdict}`) })}`
     );
-    for (const x of d.perDocument.slice(0, 20)) lines.push(`    ${L(`docs.${x.status}`, { path: x.path, units: x.units, kept: x.kept, estimated: x.estimated, review: x.review, missing: x.missing })}`);
-    for (const i of d.items.slice(0, 10)) lines.push(item(i));
-    if (d.items.length > 10) lines.push(`    ${L("keep.more", { count: d.items.length - 10 })}`);
+    for (const x of d.perDocument.slice(0, 20)) lines2.push(`    ${L(`docs.${x.status}`, { path: x.path, units: x.units, kept: x.kept, estimated: x.estimated, review: x.review, missing: x.missing })}`);
+    for (const i of d.items.slice(0, 10)) lines2.push(item(i));
+    if (d.items.length > 10) lines2.push(`    ${L("keep.more", { count: d.items.length - 10 })}`);
   }
   if (unchecked(d.notVerified) || d.verdict !== "none") {
-    lines.push(`  ${L("docs.notVerified", { code: d.notVerified.codeBlocks, html: d.notVerified.html, images: d.notVerified.images, documents: d.notVerified.documents })}`);
+    lines2.push(`  ${L("docs.notVerified", { code: d.notVerified.codeBlocks, html: d.notVerified.html, images: d.notVerified.images, documents: d.notVerified.documents })}`);
   }
   if (c.brokenLinks.length) {
-    lines.push("", L("links.title"));
-    for (const l of c.brokenLinks.slice(0, 20)) lines.push(`  ${l.path}:${l.line} -> ${l.target}`);
-    if (c.brokenLinks.length > 20) lines.push(`  ${L("keep.more", { count: c.brokenLinks.length - 20 })}`);
+    lines2.push("", L("links.title"));
+    for (const l of c.brokenLinks.slice(0, 20)) lines2.push(`  ${l.path}:${l.line} -> ${l.target}`);
+    if (c.brokenLinks.length > 20) lines2.push(`  ${L("keep.more", { count: c.brokenLinks.length - 20 })}`);
   }
-  return lines.join("\n") + "\n";
+  return lines2.join("\n") + "\n";
 }
 function compareJson(c, tool2, locale) {
   const agent = (p) => t(locale, `platform.${p}`);
@@ -12684,7 +15428,7 @@ function badgeLink(folder2, file, path = nodePath) {
 }
 
 // ../ui/rule-docs.ts
-var RULE_ORDER = ["MD-001", "MD-003", "MD-002", "AI-001", "AI-002", "AI-003", "AI-004", "SEC-001", "SEC-002", "DEP-001", "DEP-002", "MCP-001", "MCP-002", "AGT-001", "AGT-002", "DOC-001", "DUP-001", "ARC-001", "ARC-002", "OPS-001", "OPS-002", "OPS-003"];
+var RULE_ORDER = ["MD-001", "MD-003", "MD-002", "AI-001", "AI-002", "AI-003", "AI-004", "SEC-001", "SEC-002", "DEP-001", "DEP-002", "MCP-001", "MCP-002", "AGT-001", "AGT-002", "DOC-001", "DOC-002", "DUP-001", "ARC-001", "ARC-002", "OPS-001", "OPS-002", "OPS-003", "OPS-004", "OPS-005"];
 var SCOPE_SUFFIX = { "SEC-002": ".local", "MD-001": ".m2", "MD-002": ".all", "MD-003": ".m1", "AI-001": ".m2", "AI-002": ".m2", "AI-003": ".m2", "AI-004": ".m2" };
 var ruleScopeKey = (id) => `${id.toLowerCase().replace("-", "")}.scope${SCOPE_SUFFIX[id] ?? ""}`;
 var ruleDocs = {
@@ -12705,12 +15449,15 @@ var ruleDocs = {
     "AGT-001": { why: "Agent Skills are found by their front matter. A missing name or description, or a name that does not match the folder, makes the skill hard to find or unused.", fix: "Add name and description in the front matter, use lowercase words joined by hyphens, and match the folder name." },
     "AGT-002": { why: "When two instruction files ask for different package managers or indentation, the assistant has to guess which one wins.", fix: "Choose one convention, state it in one shared file and remove the conflicting line." },
     "DOC-001": { why: "An assistant follows the commands and paths in its instruction files. A wrong package manager, a missing script or a stale path makes it run the wrong thing or look for files that are gone.", fix: "Update the instruction or README line to match the project, or restore what it points to." },
+    "DOC-002": { why: "An assistant calls the endpoints the docs name. A path or method that no longer exists sends it to a 404 or the wrong handler.", fix: "Keep API paths in the docs in step with the routes, and name the method the route accepts." },
     "DUP-001": { why: "Copied blocks of code have to be fixed in every copy; missing one is a common source of bugs.", fix: "Move the shared lines into a function or module and call it from each place." },
     "ARC-001": { why: "Modules that import each other in a loop can load half-initialised values and make the code hard to split or test.", fix: "Move the shared part into a separate module both can import, or reverse one of the imports." },
     "ARC-002": { why: "A relative import that matches no file fails at build or run time, often only on a clean checkout.", fix: "Correct the path or add the missing file. Files generated during the build can be ignored." },
     "OPS-001": { why: "Without CI, nobody checks that the project still installs and builds on a clean machine; without a lockfile, installs can differ.", fix: "Add a CI workflow that installs, builds and tests on every pull request, and commit the lockfile." },
     "OPS-002": { why: "With no test command or test files, neither people nor coding assistants can confirm a change is safe.", fix: 'Add a real "test" script and tests for the main flows.' },
-    "OPS-003": { why: "Unpinned base images change under you, containers running as root widen the impact of a bug, and missing .dockerignore files copy secrets into images.", fix: "Pin base images to a tag or digest, switch to a non-root USER, avoid ADD with URLs and add a .dockerignore." }
+    "OPS-003": { why: "Unpinned base images change under you, containers running as root widen the impact of a bug, and missing .dockerignore files copy secrets into images.", fix: "Pin base images to a tag or digest, switch to a non-root USER, avoid ADD with URLs and add a .dockerignore." },
+    "OPS-004": { why: "Code that reads an environment variable the example env file does not list fails on a new machine or deploy until someone finds the missing name.", fix: "List every variable the code reads in .env.example with a placeholder value and a short comment." },
+    "OPS-005": { why: "A notebook saved after running cells out of order, or with an error in it, shows results that running it from the top may not give: the next reader cannot trust or reproduce them.", fix: "Restart the kernel, run all cells and save; clear the outputs before committing if the notebook is meant to be run fresh." }
   },
   ko: {
     "MD-001": { why: "\uC81C\uBAA9 \uB2E8\uACC4\uB97C \uAC74\uB108\uB6F0\uBA74(h1 \uB2E4\uC74C h3) \uC0AC\uB78C, \uD654\uBA74 \uB0AD\uB3C5\uAE30, AI \uB3C4\uAD6C\uAC00 \uBB38\uC11C \uAD6C\uC870\uB97C \uB530\uB77C\uAC00\uAE30 \uC5B4\uB824\uC6CC\uC694.", fix: "\uC81C\uBAA9\uC744 \uD55C \uB2E8\uACC4\uC529\uB9CC \uB0AE\uCD94\uAC70\uB098, \uBE60\uC9C4 \uC0C1\uC704 \uC81C\uBAA9\uC744 \uCD94\uAC00\uD558\uC138\uC694." },
@@ -12729,12 +15476,15 @@ var ruleDocs = {
     "AGT-001": { why: "Agent Skills\uB294 front matter\uB85C \uCC3E\uC544\uC694. name\xB7description\uC774 \uC5C6\uAC70\uB098 \uC774\uB984\uC774 \uD3F4\uB354\uC640 \uB2E4\uB974\uBA74 \uC2A4\uD0AC\uC744 \uCC3E\uAE30 \uC5B4\uB835\uAC70\uB098 \uC4F0\uC774\uC9C0 \uC54A\uC544\uC694.", fix: "front matter\uC5D0 name\uACFC description\uC744 \uB123\uACE0, \uC774\uB984\uC740 \uC18C\uBB38\uC790\uC640 \uD558\uC774\uD508\uC73C\uB85C, \uD3F4\uB354 \uC774\uB984\uACFC \uAC19\uAC8C \uD558\uC138\uC694." },
     "AGT-002": { why: "\uB450 \uC9C0\uC2DC \uD30C\uC77C\uC774 \uC11C\uB85C \uB2E4\uB978 \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uB098 \uB4E4\uC5EC\uC4F0\uAE30\uB97C \uC694\uAD6C\uD558\uBA74 \uB3C4\uC6B0\uBBF8\uAC00 \uC5B4\uB290 \uCABD\uC744 \uB530\uB97C\uC9C0 \uCD94\uCE21\uD574\uC57C \uD574\uC694.", fix: "\uADDC\uCE59 \uD558\uB098\uB97C \uC815\uD574 \uACF5\uD1B5 \uD30C\uC77C \uD55C\uACF3\uC5D0 \uC801\uACE0, \uC5B4\uAE0B\uB098\uB294 \uC904\uC740 \uC9C0\uC6B0\uC138\uC694." },
     "DOC-001": { why: "\uB3C4\uC6B0\uBBF8\uB294 \uC9C0\uC2DC \uD30C\uC77C\uC5D0 \uC801\uD78C \uBA85\uB839\uACFC \uACBD\uB85C\uB97C \uADF8\uB300\uB85C \uB530\uB985\uB2C8\uB2E4. \uD328\uD0A4\uC9C0 \uAD00\uB9AC\uC790\uAC00 \uB2E4\uB974\uAC70\uB098, \uC2A4\uD06C\uB9BD\uD2B8\uAC00 \uC5C6\uAC70\uB098, \uACBD\uB85C\uAC00 \uB0A1\uC558\uC73C\uBA74 \uC798\uBABB\uB41C \uBA85\uB839\uC744 \uC2E4\uD589\uD558\uAC70\uB098 \uC5C6\uB294 \uD30C\uC77C\uC744 \uCC3E\uC544\uC694.", fix: "\uC9C0\uC2DC \uD30C\uC77C\uC774\uB098 README\uC758 \uADF8 \uC904\uC744 \uD504\uB85C\uC81D\uD2B8\uC5D0 \uB9DE\uAC8C \uACE0\uCE58\uAC70\uB098, \uAC00\uB9AC\uD0A4\uB294 \uB300\uC0C1\uC744 \uB418\uC0B4\uB9AC\uC138\uC694." },
+    "DOC-002": { why: "\uB3C4\uC6B0\uBBF8\uB294 \uBB38\uC11C\uC5D0 \uC801\uD78C \uC5D4\uB4DC\uD3EC\uC778\uD2B8\uB97C \uD638\uCD9C\uD569\uB2C8\uB2E4. \uC5C6\uC5B4\uC9C4 \uACBD\uB85C\uB098 \uBA54\uC11C\uB4DC\uB294 404\uB098 \uC5C9\uB6B1\uD55C \uCC98\uB9AC\uAE30\uB85C \uC774\uC5B4\uC838\uC694.", fix: "\uBB38\uC11C\uC758 API \uACBD\uB85C\uB97C \uB77C\uC6B0\uD2B8\uC640 \uB9DE\uCD94\uACE0, \uB77C\uC6B0\uD2B8\uAC00 \uBC1B\uB294 \uBA54\uC11C\uB4DC\uB97C \uC801\uC73C\uC138\uC694." },
     "DUP-001": { why: "\uBCF5\uC0AC\uB41C \uCF54\uB4DC\uB294 \uACE0\uCE60 \uB54C \uBAA8\uB4E0 \uC0AC\uBCF8\uC744 \uACE0\uCCD0\uC57C \uD574\uC694. \uD558\uB098\uB77C\uB3C4 \uB193\uCE58\uBA74 \uBC84\uADF8\uAC00 \uC0DD\uAE30\uAE30 \uC26C\uC6CC\uC694.", fix: "\uACF5\uD1B5 \uC904\uC744 \uD568\uC218\uB098 \uBAA8\uB4C8\uB85C \uC62E\uAE30\uACE0 \uAC01 \uC704\uCE58\uC5D0\uC11C \uBD88\uB7EC \uC4F0\uC138\uC694." },
     "ARC-001": { why: "\uC11C\uB85C\uB97C \uBD88\uB7EC\uC624\uB294 \uBAA8\uB4C8\uC740 \uCD08\uAE30\uD654\uAC00 \uB35C \uB41C \uAC12\uC744 \uC77D\uC744 \uC218 \uC788\uACE0, \uCF54\uB4DC\uB97C \uB098\uB204\uAC70\uB098 \uD14C\uC2A4\uD2B8\uD558\uAE30 \uC5B4\uB824\uC6CC\uC838\uC694.", fix: "\uACF5\uD1B5 \uBD80\uBD84\uC744 \uB458 \uB2E4 \uBD88\uB7EC\uC62C \uC218 \uC788\uB294 \uBCC4\uB3C4 \uBAA8\uB4C8\uB85C \uC62E\uAE30\uAC70\uB098, import \uD558\uB098\uC758 \uBC29\uD5A5\uC744 \uBC14\uAFB8\uC138\uC694." },
     "ARC-002": { why: "\uC5B4\uB5A4 \uD30C\uC77C\uACFC\uB3C4 \uB9DE\uC9C0 \uC54A\uB294 \uC0C1\uB300 \uACBD\uB85C import\uB294 \uBE4C\uB4DC\uB098 \uC2E4\uD589 \uB54C \uC2E4\uD328\uD558\uACE0, \uAE68\uB057\uD55C \uD658\uACBD\uC5D0\uC11C\uC57C \uB4DC\uB7EC\uB098\uB294 \uACBD\uC6B0\uAC00 \uB9CE\uC544\uC694.", fix: "\uACBD\uB85C\uB97C \uACE0\uCE58\uAC70\uB098 \uBE60\uC9C4 \uD30C\uC77C\uC744 \uCD94\uAC00\uD558\uC138\uC694. \uBE4C\uB4DC \uC911 \uC0DD\uC131\uB418\uB294 \uD30C\uC77C\uC774\uB77C\uBA74 \uBB34\uC2DC\uD574\uB3C4 \uB3FC\uC694." },
     "OPS-001": { why: "CI\uAC00 \uC5C6\uC73C\uBA74 \uAE68\uB057\uD55C \uD658\uACBD\uC5D0\uC11C \uC124\uCE58\xB7\uBE4C\uB4DC\uB418\uB294\uC9C0 \uC544\uBB34\uB3C4 \uD655\uC778\uD558\uC9C0 \uC54A\uACE0, \uC7A0\uAE08 \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uC124\uCE58 \uACB0\uACFC\uAC00 \uB2EC\uB77C\uC9C8 \uC218 \uC788\uC5B4\uC694.", fix: "PR\uB9C8\uB2E4 \uC124\uCE58\xB7\uBE4C\uB4DC\xB7\uD14C\uC2A4\uD2B8\uD558\uB294 CI \uC6CC\uD06C\uD50C\uB85C\uB97C \uCD94\uAC00\uD558\uACE0 \uC7A0\uAE08 \uD30C\uC77C\uC744 \uCEE4\uBC0B\uD558\uC138\uC694." },
     "OPS-002": { why: "\uD14C\uC2A4\uD2B8 \uBA85\uB839\uC774\uB098 \uD14C\uC2A4\uD2B8 \uD30C\uC77C\uC774 \uC5C6\uC73C\uBA74 \uC0AC\uB78C\uB3C4 \uCF54\uB529 \uB3C4\uC6B0\uBBF8\uB3C4 \uBCC0\uACBD\uC774 \uC548\uC804\uD55C\uC9C0 \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4\uC694.", fix: '\uC2E4\uC81C\uB85C \uB3D9\uC791\uD558\uB294 "test" \uC2A4\uD06C\uB9BD\uD2B8\uC640 \uC8FC\uC694 \uD750\uB984\uC758 \uD14C\uC2A4\uD2B8\uB97C \uCD94\uAC00\uD558\uC138\uC694.' },
-    "OPS-003": { why: "\uBC84\uC804\uC774 \uACE0\uC815\uB418\uC9C0 \uC54A\uC740 \uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB294 \uBAA8\uB974\uB294 \uC0AC\uC774\uC5D0 \uBC14\uB00C\uACE0, root\uB85C \uC2E4\uD589\uB418\uB294 \uCEE8\uD14C\uC774\uB108\uB294 \uBC84\uADF8\uC758 \uC601\uD5A5\uC744 \uD0A4\uC6B0\uACE0, .dockerignore\uAC00 \uC5C6\uC73C\uBA74 \uBE44\uBC00\uAC12\uC774 \uC774\uBBF8\uC9C0\uC5D0 \uB4E4\uC5B4\uAC00\uC694.", fix: "\uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB97C \uD0DC\uADF8\uB098 \uB2E4\uC774\uC81C\uC2A4\uD2B8\uB85C \uACE0\uC815\uD558\uACE0, root\uAC00 \uC544\uB2CC USER\uB85C \uBC14\uAFB8\uACE0, URL ADD\uB97C \uD53C\uD558\uACE0, .dockerignore\uB97C \uCD94\uAC00\uD558\uC138\uC694." }
+    "OPS-003": { why: "\uBC84\uC804\uC774 \uACE0\uC815\uB418\uC9C0 \uC54A\uC740 \uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB294 \uBAA8\uB974\uB294 \uC0AC\uC774\uC5D0 \uBC14\uB00C\uACE0, root\uB85C \uC2E4\uD589\uB418\uB294 \uCEE8\uD14C\uC774\uB108\uB294 \uBC84\uADF8\uC758 \uC601\uD5A5\uC744 \uD0A4\uC6B0\uACE0, .dockerignore\uAC00 \uC5C6\uC73C\uBA74 \uBE44\uBC00\uAC12\uC774 \uC774\uBBF8\uC9C0\uC5D0 \uB4E4\uC5B4\uAC00\uC694.", fix: "\uBCA0\uC774\uC2A4 \uC774\uBBF8\uC9C0\uB97C \uD0DC\uADF8\uB098 \uB2E4\uC774\uC81C\uC2A4\uD2B8\uB85C \uACE0\uC815\uD558\uACE0, root\uAC00 \uC544\uB2CC USER\uB85C \uBC14\uAFB8\uACE0, URL ADD\uB97C \uD53C\uD558\uACE0, .dockerignore\uB97C \uCD94\uAC00\uD558\uC138\uC694." },
+    "OPS-004": { why: "\uC608\uC2DC env \uD30C\uC77C\uC5D0 \uC5C6\uB294 \uD658\uACBD\uBCC0\uC218\uB97C \uCF54\uB4DC\uAC00 \uC77D\uC73C\uBA74, \uC0C8 \uCEF4\uD4E8\uD130\uB098 \uBC30\uD3EC \uD658\uACBD\uC5D0\uC11C \uB204\uAD70\uAC00 \uBE60\uC9C4 \uC774\uB984\uC744 \uCC3E\uC544\uB0BC \uB54C\uAE4C\uC9C0 \uC2E4\uD589\uC774 \uC2E4\uD328\uD574\uC694.", fix: "\uCF54\uB4DC\uAC00 \uC77D\uB294 \uD658\uACBD\uBCC0\uC218\uB97C \uBAA8\uB450 .env.example\uC5D0 \uC608\uC2DC \uAC12\uACFC \uC9E7\uC740 \uC124\uBA85\uACFC \uD568\uAED8 \uC801\uC73C\uC138\uC694." },
+    "OPS-005": { why: "\uC140\uC744 \uC21C\uC11C \uC5C6\uC774 \uC2E4\uD589\uD558\uAC70\uB098 \uC624\uB958\uAC00 \uB09C \uCC44\uB85C \uC800\uC7A5\uD55C \uB178\uD2B8\uBD81\uC740, \uCC98\uC74C\uBD80\uD130 \uC2E4\uD589\uD558\uBA74 \uB098\uC624\uC9C0 \uC54A\uC744 \uC218 \uC788\uB294 \uACB0\uACFC\uB97C \uBCF4\uC5EC \uC918\uC694. \uB2E4\uC74C \uC0AC\uB78C\uC774 \uACB0\uACFC\uB97C \uBBFF\uAC70\uB098 \uB2E4\uC2DC \uB9CC\uB4E4 \uC218 \uC5C6\uC5B4\uC694.", fix: "\uCEE4\uB110\uC744 \uB2E4\uC2DC \uC2DC\uC791\uD558\uACE0 \uBAA8\uB4E0 \uC140\uC744 \uC2E4\uD589\uD55C \uB4A4 \uC800\uC7A5\uD558\uC138\uC694. \uC0C8\uB85C \uC2E4\uD589\uD558\uB294 \uC6A9\uB3C4\uB77C\uBA74 \uCEE4\uBC0B \uC804\uC5D0 \uCD9C\uB825\uC744 \uC9C0\uC6B0\uC138\uC694." }
   },
   ja: {
     "MD-001": { why: "\u898B\u51FA\u3057\u30EC\u30D9\u30EB\u3092\u98DB\u3070\u3059(h1 \u306E\u6B21\u306B h3)\u3068\u3001\u8AAD\u3080\u4EBA\u3084\u30B9\u30AF\u30EA\u30FC\u30F3\u30EA\u30FC\u30C0\u30FC\u3001AI \u30C4\u30FC\u30EB\u304C\u6587\u66F8\u306E\u69CB\u6210\u3092\u305F\u3069\u308A\u306B\u304F\u304F\u306A\u308A\u307E\u3059\u3002", fix: "\u898B\u51FA\u3057\u306F\u4E00\u6BB5\u305A\u3064\u4E0B\u3052\u308B\u304B\u3001\u8DB3\u308A\u306A\u3044\u89AA\u898B\u51FA\u3057\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
@@ -12753,12 +15503,15 @@ var ruleDocs = {
     "AGT-001": { why: "Agent Skills \u306F front matter \u3067\u898B\u3064\u3051\u3089\u308C\u307E\u3059\u3002name \u3084 description \u304C\u306A\u3044\u3001\u307E\u305F\u306F\u540D\u524D\u304C\u30D5\u30A9\u30EB\u30C0\u30FC\u3068\u9055\u3046\u3068\u3001\u30B9\u30AD\u30EB\u304C\u898B\u3064\u3051\u306B\u304F\u304F\u306A\u308A\u4F7F\u308F\u308C\u307E\u305B\u3093\u3002", fix: "front matter \u306B name \u3068 description \u3092\u5165\u308C\u3001\u540D\u524D\u306F\u5C0F\u6587\u5B57\u3068\u30CF\u30A4\u30D5\u30F3\u306B\u3057\u3066\u30D5\u30A9\u30EB\u30C0\u30FC\u540D\u3068\u5408\u308F\u305B\u3066\u304F\u3060\u3055\u3044\u3002" },
     "AGT-002": { why: "2 \u3064\u306E\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u304C\u5225\u3005\u306E\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u3084\u30A4\u30F3\u30C7\u30F3\u30C8\u3092\u6C42\u3081\u308B\u3068\u3001\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u306F\u3069\u3061\u3089\u306B\u5F93\u3046\u304B\u63A8\u6E2C\u3059\u308B\u3057\u304B\u3042\u308A\u307E\u305B\u3093\u3002", fix: "\u30EB\u30FC\u30EB\u3092 1 \u3064\u306B\u6C7A\u3081\u3066\u5171\u901A\u30D5\u30A1\u30A4\u30EB 1 \u304B\u6240\u306B\u66F8\u304D\u3001\u98DF\u3044\u9055\u3046\u884C\u306F\u524A\u9664\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
     "DOC-001": { why: "\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u306F\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u306E\u30B3\u30DE\u30F3\u30C9\u3068\u30D1\u30B9\u306B\u305D\u306E\u307E\u307E\u5F93\u3044\u307E\u3059\u3002\u30D1\u30C3\u30B1\u30FC\u30B8\u30DE\u30CD\u30FC\u30B8\u30E3\u30FC\u306E\u9055\u3044\u3001\u5B58\u5728\u3057\u306A\u3044\u30B9\u30AF\u30EA\u30D7\u30C8\u3001\u53E4\u3044\u30D1\u30B9\u304C\u3042\u308B\u3068\u3001\u8AA4\u3063\u305F\u30B3\u30DE\u30F3\u30C9\u3092\u5B9F\u884C\u3057\u305F\u308A\u3001\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3092\u63A2\u3057\u305F\u308A\u3057\u307E\u3059\u3002", fix: "\u6307\u793A\u30D5\u30A1\u30A4\u30EB\u3084 README \u306E\u8A72\u5F53\u884C\u3092\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8\u306B\u5408\u308F\u305B\u3066\u76F4\u3059\u304B\u3001\u53C2\u7167\u5148\u3092\u623B\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "DOC-002": { why: "\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u306F\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306B\u3042\u308B\u30A8\u30F3\u30C9\u30DD\u30A4\u30F3\u30C8\u3092\u547C\u3073\u51FA\u3057\u307E\u3059\u3002\u306A\u304F\u306A\u3063\u305F\u30D1\u30B9\u3084\u30E1\u30BD\u30C3\u30C9\u306F 404 \u3084\u5225\u306E\u51E6\u7406\u306B\u3064\u306A\u304C\u308A\u307E\u3059\u3002", fix: "\u30C9\u30AD\u30E5\u30E1\u30F3\u30C8\u306E API \u30D1\u30B9\u3092\u30EB\u30FC\u30C8\u3068\u5408\u308F\u305B\u3001\u30EB\u30FC\u30C8\u304C\u53D7\u3051\u4ED8\u3051\u308B\u30E1\u30BD\u30C3\u30C9\u3092\u66F8\u3044\u3066\u304F\u3060\u3055\u3044\u3002" },
     "DUP-001": { why: "\u30B3\u30D4\u30FC\u3055\u308C\u305F\u30B3\u30FC\u30C9\u306F\u3001\u76F4\u3059\u3068\u304D\u306B\u3059\u3079\u3066\u306E\u30B3\u30D4\u30FC\u3092\u76F4\u3059\u5FC5\u8981\u304C\u3042\u308A\u307E\u3059\u30021 \u3064\u3067\u3082\u6F0F\u308C\u308B\u3068\u30D0\u30B0\u306E\u539F\u56E0\u306B\u306A\u308A\u307E\u3059\u3002", fix: "\u5171\u901A\u306E\u884C\u3092\u95A2\u6570\u304B\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u307E\u3068\u3081\u3001\u5404\u7B87\u6240\u304B\u3089\u547C\u3073\u51FA\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
     "ARC-001": { why: "\u4E92\u3044\u3092\u8AAD\u307F\u8FBC\u3080\u30E2\u30B8\u30E5\u30FC\u30EB\u306F\u521D\u671F\u5316\u9014\u4E2D\u306E\u5024\u3092\u8AAD\u3080\u3053\u3068\u304C\u3042\u308A\u3001\u30B3\u30FC\u30C9\u306E\u5206\u5272\u3084\u30C6\u30B9\u30C8\u3082\u96E3\u3057\u304F\u306A\u308A\u307E\u3059\u3002", fix: "\u5171\u901A\u90E8\u5206\u3092\u4E21\u65B9\u304C\u8AAD\u307F\u8FBC\u3081\u308B\u5225\u30E2\u30B8\u30E5\u30FC\u30EB\u306B\u79FB\u3059\u304B\u3001import \u306E\u5411\u304D\u3092 1 \u3064\u5909\u3048\u3066\u304F\u3060\u3055\u3044\u3002" },
     "ARC-002": { why: "\u3069\u306E\u30D5\u30A1\u30A4\u30EB\u306B\u3082\u4E00\u81F4\u3057\u306A\u3044\u76F8\u5BFE\u30D1\u30B9\u306E import \u306F\u30D3\u30EB\u30C9\u3084\u5B9F\u884C\u6642\u306B\u5931\u6557\u3057\u3001\u30AF\u30EA\u30FC\u30F3\u306A\u74B0\u5883\u3067\u521D\u3081\u3066\u8868\u306B\u51FA\u308B\u3053\u3068\u304C\u591A\u3044\u3067\u3059\u3002", fix: "\u30D1\u30B9\u3092\u76F4\u3059\u304B\u3001\u8DB3\u308A\u306A\u3044\u30D5\u30A1\u30A4\u30EB\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u30D3\u30EB\u30C9\u4E2D\u306B\u751F\u6210\u3055\u308C\u308B\u30D5\u30A1\u30A4\u30EB\u306A\u3089\u7121\u8996\u3057\u3066\u304B\u307E\u3044\u307E\u305B\u3093\u3002" },
     "OPS-001": { why: "CI \u304C\u306A\u3044\u3068\u30AF\u30EA\u30FC\u30F3\u306A\u74B0\u5883\u3067\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u3084\u30D3\u30EB\u30C9\u304C\u3067\u304D\u308B\u304B\u8AB0\u3082\u78BA\u8A8D\u305B\u305A\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u304C\u306A\u3044\u3068\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u7D50\u679C\u304C\u5909\u308F\u308B\u3053\u3068\u304C\u3042\u308A\u307E\u3059\u3002", fix: "\u30D7\u30EB\u30EA\u30AF\u30A8\u30B9\u30C8\u3054\u3068\u306B\u30A4\u30F3\u30B9\u30C8\u30FC\u30EB\u30FB\u30D3\u30EB\u30C9\u30FB\u30C6\u30B9\u30C8\u3059\u308B CI \u30EF\u30FC\u30AF\u30D5\u30ED\u30FC\u3092\u8FFD\u52A0\u3057\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u3092\u30B3\u30DF\u30C3\u30C8\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
     "OPS-002": { why: "\u30C6\u30B9\u30C8\u30B3\u30DE\u30F3\u30C9\u3084\u30C6\u30B9\u30C8\u30D5\u30A1\u30A4\u30EB\u304C\u306A\u3044\u3068\u3001\u4EBA\u3082\u30B3\u30FC\u30C7\u30A3\u30F3\u30B0\u30A2\u30B7\u30B9\u30BF\u30F3\u30C8\u3082\u5909\u66F4\u304C\u5B89\u5168\u304B\u78BA\u304B\u3081\u3089\u308C\u307E\u305B\u3093\u3002", fix: '\u5B9F\u969B\u306B\u52D5\u304F "test" \u30B9\u30AF\u30EA\u30D7\u30C8\u3068\u3001\u4E3B\u8981\u306A\u6D41\u308C\u306E\u30C6\u30B9\u30C8\u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002' },
-    "OPS-003": { why: "\u30D0\u30FC\u30B8\u30E7\u30F3\u672A\u56FA\u5B9A\u306E\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u306F\u77E5\u3089\u306A\u3044\u3046\u3061\u306B\u5909\u308F\u308A\u3001root \u3067\u52D5\u304F\u30B3\u30F3\u30C6\u30CA\u306F\u30D0\u30B0\u306E\u5F71\u97FF\u3092\u5E83\u3052\u3001.dockerignore \u304C\u306A\u3044\u3068\u79D8\u5BC6\u306E\u5024\u304C\u30A4\u30E1\u30FC\u30B8\u306B\u5165\u308A\u307E\u3059\u3002", fix: "\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u3092\u30BF\u30B0\u304B\u30C0\u30A4\u30B8\u30A7\u30B9\u30C8\u3067\u56FA\u5B9A\u3057\u3001root \u4EE5\u5916\u306E USER \u306B\u5207\u308A\u66FF\u3048\u3001URL \u306E ADD \u3092\u907F\u3051\u3001.dockerignore \u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002" }
+    "OPS-003": { why: "\u30D0\u30FC\u30B8\u30E7\u30F3\u672A\u56FA\u5B9A\u306E\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u306F\u77E5\u3089\u306A\u3044\u3046\u3061\u306B\u5909\u308F\u308A\u3001root \u3067\u52D5\u304F\u30B3\u30F3\u30C6\u30CA\u306F\u30D0\u30B0\u306E\u5F71\u97FF\u3092\u5E83\u3052\u3001.dockerignore \u304C\u306A\u3044\u3068\u79D8\u5BC6\u306E\u5024\u304C\u30A4\u30E1\u30FC\u30B8\u306B\u5165\u308A\u307E\u3059\u3002", fix: "\u30D9\u30FC\u30B9\u30A4\u30E1\u30FC\u30B8\u3092\u30BF\u30B0\u304B\u30C0\u30A4\u30B8\u30A7\u30B9\u30C8\u3067\u56FA\u5B9A\u3057\u3001root \u4EE5\u5916\u306E USER \u306B\u5207\u308A\u66FF\u3048\u3001URL \u306E ADD \u3092\u907F\u3051\u3001.dockerignore \u3092\u8FFD\u52A0\u3057\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "OPS-004": { why: "\u30B5\u30F3\u30D7\u30EB env \u30D5\u30A1\u30A4\u30EB\u306B\u306A\u3044\u74B0\u5883\u5909\u6570\u3092\u30B3\u30FC\u30C9\u304C\u8AAD\u3080\u3068\u3001\u65B0\u3057\u3044\u30DE\u30B7\u30F3\u3084\u30C7\u30D7\u30ED\u30A4\u5148\u3067\u8AB0\u304B\u304C\u629C\u3051\u305F\u540D\u524D\u3092\u898B\u3064\u3051\u308B\u307E\u3067\u52D5\u304D\u307E\u305B\u3093\u3002", fix: "\u30B3\u30FC\u30C9\u304C\u8AAD\u3080\u74B0\u5883\u5909\u6570\u3092\u3059\u3079\u3066 .env.example \u306B\u4F8B\u306E\u5024\u3068\u77ED\u3044\u8AAC\u660E\u4ED8\u304D\u3067\u66F8\u3044\u3066\u304F\u3060\u3055\u3044\u3002" },
+    "OPS-005": { why: "\u30BB\u30EB\u3092\u9806\u4E0D\u540C\u3067\u5B9F\u884C\u3057\u305F\u308A\u3001\u30A8\u30E9\u30FC\u304C\u51FA\u305F\u307E\u307E\u4FDD\u5B58\u3057\u305F\u30CE\u30FC\u30C8\u30D6\u30C3\u30AF\u306F\u3001\u6700\u521D\u304B\u3089\u5B9F\u884C\u3059\u308B\u3068\u51FA\u306A\u3044\u304B\u3082\u3057\u308C\u306A\u3044\u7D50\u679C\u3092\u898B\u305B\u307E\u3059\u3002\u6B21\u306E\u4EBA\u306F\u7D50\u679C\u3092\u4FE1\u3058\u308B\u3053\u3068\u3082\u518D\u73FE\u3059\u308B\u3053\u3068\u3082\u3067\u304D\u307E\u305B\u3093\u3002", fix: "\u30AB\u30FC\u30CD\u30EB\u3092\u518D\u8D77\u52D5\u3057\u3066\u3059\u3079\u3066\u306E\u30BB\u30EB\u3092\u5B9F\u884C\u3057\u3001\u4FDD\u5B58\u3057\u3066\u304F\u3060\u3055\u3044\u3002\u65B0\u3057\u304F\u5B9F\u884C\u3059\u308B\u524D\u63D0\u306A\u3089\u3001\u30B3\u30DF\u30C3\u30C8\u524D\u306B\u51FA\u529B\u3092\u6D88\u3057\u3066\u304F\u3060\u3055\u3044\u3002" }
   },
   "zh-Hans": {
     "MD-001": { why: "\u8DF3\u8FC7\u6807\u9898\u7EA7\u522B\uFF08h1 \u540E\u76F4\u63A5 h3\uFF09\u4F1A\u8BA9\u8BFB\u8005\u3001\u5C4F\u5E55\u9605\u8BFB\u5668\u548C AI \u5DE5\u5177\u96BE\u4EE5\u7406\u89E3\u6587\u6863\u7ED3\u6784\u3002", fix: "\u6BCF\u6B21\u53EA\u964D\u4F4E\u4E00\u7EA7\u6807\u9898\uFF0C\u6216\u8865\u4E0A\u7F3A\u5931\u7684\u4E0A\u7EA7\u6807\u9898\u3002" },
@@ -12777,12 +15530,15 @@ var ruleDocs = {
     "AGT-001": { why: "Agent Skills \u901A\u8FC7 front matter \u88AB\u53D1\u73B0\u3002\u7F3A\u5C11 name \u6216 description\uFF0C\u6216\u540D\u79F0\u4E0E\u76EE\u5F55\u4E0D\u4E00\u81F4\uFF0C\u6280\u80FD\u5C31\u96BE\u4EE5\u88AB\u627E\u5230\u6216\u4E0D\u4F1A\u88AB\u4F7F\u7528\u3002", fix: "\u5728 front matter \u4E2D\u586B\u5199 name \u548C description\uFF0C\u540D\u79F0\u4F7F\u7528\u5C0F\u5199\u5B57\u6BCD\u52A0\u8FDE\u5B57\u7B26\uFF0C\u5E76\u4E0E\u76EE\u5F55\u540D\u4E00\u81F4\u3002" },
     "AGT-002": { why: "\u4E24\u4E2A\u6307\u4EE4\u6587\u4EF6\u8981\u6C42\u4E0D\u540C\u7684\u5305\u7BA1\u7406\u5668\u6216\u7F29\u8FDB\u65F6\uFF0C\u52A9\u624B\u53EA\u80FD\u731C\u6D4B\u8BE5\u542C\u54EA\u4E00\u4E2A\u3002", fix: "\u786E\u5B9A\u4E00\u79CD\u7EA6\u5B9A\uFF0C\u5199\u5728\u4E00\u4E2A\u5171\u4EAB\u6587\u4EF6\u4E2D\uFF0C\u5E76\u5220\u9664\u51B2\u7A81\u7684\u90A3\u4E00\u884C\u3002" },
     "DOC-001": { why: "\u52A9\u624B\u4F1A\u7167\u642C\u6307\u4EE4\u6587\u4EF6\u4E2D\u7684\u547D\u4EE4\u548C\u8DEF\u5F84\u3002\u5305\u7BA1\u7406\u5668\u4E0D\u4E00\u81F4\u3001\u811A\u672C\u4E0D\u5B58\u5728\u6216\u8DEF\u5F84\u8FC7\u65F6\uFF0C\u4F1A\u8BA9\u5B83\u8FD0\u884C\u9519\u8BEF\u7684\u547D\u4EE4\u6216\u5BFB\u627E\u5DF2\u4E0D\u5B58\u5728\u7684\u6587\u4EF6\u3002", fix: "\u628A\u6307\u4EE4\u6587\u4EF6\u6216 README \u4E2D\u7684\u90A3\u4E00\u884C\u6539\u6210\u4E0E\u9879\u76EE\u4E00\u81F4\uFF0C\u6216\u6062\u590D\u5B83\u6307\u5411\u7684\u5185\u5BB9\u3002" },
+    "DOC-002": { why: "\u52A9\u624B\u4F1A\u8C03\u7528\u6587\u6863\u4E2D\u5199\u7684\u63A5\u53E3\u3002\u5DF2\u4E0D\u5B58\u5728\u7684\u8DEF\u5F84\u6216\u65B9\u6CD5\u4F1A\u5BFC\u81F4 404 \u6216\u8FDB\u5165\u9519\u8BEF\u7684\u5904\u7406\u51FD\u6570\u3002", fix: "\u8BA9\u6587\u6863\u4E2D\u7684 API \u8DEF\u5F84\u4E0E\u8DEF\u7531\u4FDD\u6301\u4E00\u81F4\uFF0C\u5E76\u5199\u660E\u8DEF\u7531\u63A5\u53D7\u7684\u65B9\u6CD5\u3002" },
     "DUP-001": { why: "\u590D\u5236\u7684\u4EE3\u7801\u5728\u4FEE\u6539\u65F6\u5FC5\u987B\u6539\u52A8\u6BCF\u4E00\u4EFD\u526F\u672C\uFF0C\u6F0F\u6389\u4E00\u5904\u5C31\u5BB9\u6613\u4EA7\u751F\u7F3A\u9677\u3002", fix: "\u628A\u5171\u540C\u7684\u4EE3\u7801\u63D0\u53D6\u5230\u51FD\u6570\u6216\u6A21\u5757\u4E2D\uFF0C\u5728\u5404\u5904\u8C03\u7528\u3002" },
     "ARC-001": { why: "\u76F8\u4E92\u5BFC\u5165\u7684\u6A21\u5757\u53EF\u80FD\u8BFB\u5230\u5C1A\u672A\u521D\u59CB\u5316\u5B8C\u6210\u7684\u503C\uFF0C\u4EE3\u7801\u4E5F\u66F4\u96BE\u62C6\u5206\u548C\u6D4B\u8BD5\u3002", fix: "\u628A\u5171\u4EAB\u90E8\u5206\u79FB\u5230\u4E24\u8005\u90FD\u80FD\u5BFC\u5165\u7684\u72EC\u7ACB\u6A21\u5757\uFF0C\u6216\u53CD\u8F6C\u5176\u4E2D\u4E00\u4E2A\u5BFC\u5165\u3002" },
     "ARC-002": { why: "\u627E\u4E0D\u5230\u5BF9\u5E94\u6587\u4EF6\u7684\u76F8\u5BF9\u8DEF\u5F84\u5BFC\u5165\u4F1A\u5728\u6784\u5EFA\u6216\u8FD0\u884C\u65F6\u5931\u8D25\uFF0C\u800C\u4E14\u5F80\u5F80\u53EA\u5728\u5E72\u51C0\u7684\u73AF\u5883\u4E2D\u624D\u66B4\u9732\u3002", fix: "\u4FEE\u6B63\u8DEF\u5F84\u6216\u8865\u4E0A\u7F3A\u5931\u7684\u6587\u4EF6\u3002\u6784\u5EFA\u65F6\u751F\u6210\u7684\u6587\u4EF6\u53EF\u4EE5\u5FFD\u7565\u3002" },
     "OPS-001": { why: "\u6CA1\u6709 CI\uFF0C\u5C31\u6CA1\u4EBA\u786E\u8BA4\u9879\u76EE\u5728\u5E72\u51C0\u73AF\u5883\u4E2D\u80FD\u5426\u5B89\u88C5\u548C\u6784\u5EFA\uFF1B\u6CA1\u6709\u9501\u6587\u4EF6\uFF0C\u6BCF\u6B21\u5B89\u88C5\u7ED3\u679C\u53EF\u80FD\u4E0D\u540C\u3002", fix: "\u6DFB\u52A0\u5728\u6BCF\u4E2A\u62C9\u53D6\u8BF7\u6C42\u4E0A\u5B89\u88C5\u3001\u6784\u5EFA\u548C\u6D4B\u8BD5\u7684 CI \u5DE5\u4F5C\u6D41\uFF0C\u5E76\u63D0\u4EA4\u9501\u6587\u4EF6\u3002" },
     "OPS-002": { why: "\u6CA1\u6709\u6D4B\u8BD5\u547D\u4EE4\u6216\u6D4B\u8BD5\u6587\u4EF6\uFF0C\u4EBA\u548C\u7F16\u7A0B\u52A9\u624B\u90FD\u65E0\u6CD5\u786E\u8BA4\u6539\u52A8\u662F\u5426\u5B89\u5168\u3002", fix: '\u6DFB\u52A0\u771F\u6B63\u53EF\u8FD0\u884C\u7684 "test" \u811A\u672C\uFF0C\u4EE5\u53CA\u8986\u76D6\u4E3B\u8981\u6D41\u7A0B\u7684\u6D4B\u8BD5\u3002' },
-    "OPS-003": { why: "\u672A\u56FA\u5B9A\u7248\u672C\u7684\u57FA\u7840\u955C\u50CF\u4F1A\u5728\u4E0D\u77E5\u4E0D\u89C9\u4E2D\u53D8\u5316\uFF0C\u4EE5 root \u8FD0\u884C\u7684\u5BB9\u5668\u4F1A\u653E\u5927\u7F3A\u9677\u7684\u5F71\u54CD\uFF0C\u7F3A\u5C11 .dockerignore \u4F1A\u628A\u673A\u5BC6\u6253\u8FDB\u955C\u50CF\u3002", fix: "\u7528\u6807\u7B7E\u6216\u6458\u8981\u56FA\u5B9A\u57FA\u7840\u955C\u50CF\uFF0C\u5207\u6362\u5230\u975E root \u7684 USER\uFF0C\u907F\u514D\u7528 ADD \u4E0B\u8F7D URL\uFF0C\u5E76\u6DFB\u52A0 .dockerignore\u3002" }
+    "OPS-003": { why: "\u672A\u56FA\u5B9A\u7248\u672C\u7684\u57FA\u7840\u955C\u50CF\u4F1A\u5728\u4E0D\u77E5\u4E0D\u89C9\u4E2D\u53D8\u5316\uFF0C\u4EE5 root \u8FD0\u884C\u7684\u5BB9\u5668\u4F1A\u653E\u5927\u7F3A\u9677\u7684\u5F71\u54CD\uFF0C\u7F3A\u5C11 .dockerignore \u4F1A\u628A\u673A\u5BC6\u6253\u8FDB\u955C\u50CF\u3002", fix: "\u7528\u6807\u7B7E\u6216\u6458\u8981\u56FA\u5B9A\u57FA\u7840\u955C\u50CF\uFF0C\u5207\u6362\u5230\u975E root \u7684 USER\uFF0C\u907F\u514D\u7528 ADD \u4E0B\u8F7D URL\uFF0C\u5E76\u6DFB\u52A0 .dockerignore\u3002" },
+    "OPS-004": { why: "\u4EE3\u7801\u8BFB\u53D6\u793A\u4F8B env \u6587\u4EF6\u4E2D\u6CA1\u6709\u7684\u73AF\u5883\u53D8\u91CF\u65F6\uFF0C\u5728\u65B0\u673A\u5668\u6216\u90E8\u7F72\u73AF\u5883\u4E0A\u4F1A\u4E00\u76F4\u5931\u8D25\uFF0C\u76F4\u5230\u6709\u4EBA\u627E\u51FA\u7F3A\u5C11\u7684\u540D\u79F0\u3002", fix: "\u628A\u4EE3\u7801\u8BFB\u53D6\u7684\u6BCF\u4E2A\u73AF\u5883\u53D8\u91CF\u8FDE\u540C\u793A\u4F8B\u503C\u548C\u7B80\u77ED\u8BF4\u660E\u5199\u8FDB .env.example\u3002" },
+    "OPS-005": { why: "\u4E71\u5E8F\u8FD0\u884C\u5355\u5143\u6216\u5E26\u7740\u9519\u8BEF\u4FDD\u5B58\u7684\u7B14\u8BB0\u672C\uFF0C\u663E\u793A\u7684\u7ED3\u679C\u53EF\u80FD\u662F\u4ECE\u5934\u8FD0\u884C\u65F6\u5F97\u4E0D\u5230\u7684\uFF0C\u4E0B\u4E00\u4F4D\u8BFB\u8005\u65E2\u65E0\u6CD5\u4FE1\u4EFB\u4E5F\u65E0\u6CD5\u590D\u73B0\u3002", fix: "\u91CD\u542F\u5185\u6838\u3001\u8FD0\u884C\u5168\u90E8\u5355\u5143\u540E\u4FDD\u5B58\uFF1B\u5982\u679C\u7B14\u8BB0\u672C\u5E94\u5F53\u91CD\u65B0\u8FD0\u884C\uFF0C\u8BF7\u5728\u63D0\u4EA4\u524D\u6E05\u9664\u8F93\u51FA\u3002" }
   }
 };
 
@@ -12884,10 +15640,23 @@ function summarize(r, locale, max) {
       // Not inspected: a clean result covers only what was read.
       files_excluded: c.excluded,
       excluded_by_reason: c.excludedByReason,
+      // Folders skipped whole by ignore files: their files are not in the counts above.
+      ignored_directories: c.ignoredDirectories ?? [],
       unverified_references: r.report.rules.reduce((n, x) => n + x.unverified.length, 0),
       partial: c.partial,
       reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params))
     },
+    // Detected stack and, per language, the checks RepoRefit has verified (support matrix). Empty checks: detected only.
+    stack: r.report.metrics.stack ? {
+      languages: r.report.metrics.stack.languages.map((l) => ({ name: l.name, files: l.files, checks: l.checks })),
+      package_managers: r.report.metrics.stack.packageManagers.map((p) => ({ name: p.name, lockfiles: p.lockfiles, exact_versions: p.exactVersions })),
+      frameworks: r.report.metrics.stack.frameworks.map((x) => x.name),
+      databases: r.report.metrics.stack.databases.map((x) => x.name),
+      infrastructure: r.report.metrics.stack.infrastructure.map((x) => x.name),
+      ci: r.report.metrics.stack.ci.map((x) => x.name),
+      modules: r.report.metrics.stack.modulesTotal,
+      detected_only_files: r.report.metrics.stack.detectedOnly
+    } : null,
     findings: r.findings.slice(0, max).map((f) => ({
       rule: f.ruleId,
       severity: f.severity,
@@ -13028,7 +15797,7 @@ Exit codes: 0 ok, 1 findings at or above --fail-on, 2 usage, read or write error
 Docs: ${DOCS}`;
 var COMMANDS = /* @__PURE__ */ new Set(["scan", "fix", "report", "badge", "compare", "rules", "mcp", "help", "version"]);
 var VALUED = /* @__PURE__ */ new Set(["tool", "format", "out", "lang", "fail-on", "ignore", "max-files", "max-read-mb"]);
-function parse2(argv) {
+function parse3(argv) {
   const opts = {};
   const ignore = [];
   const flags = /* @__PURE__ */ new Set();
@@ -13058,22 +15827,34 @@ var where2 = (locale, f) => f.line ? `${f.path}:${f.line}` : t(locale, "report.p
 function renderText(r, locale) {
   const rank = { high: 0, medium: 1, low: 2, info: 3, unknown: 4 };
   const c = r.report.coverage;
-  const lines = [t(locale, "cli.header", { tool: r.tool, read: c.inspected, listed: c.discovered, seconds: (r.elapsedMs / 1e3).toFixed(1) }), ""];
-  for (const f of [...r.findings].sort((a, b2) => rank[a.severity] - rank[b2.severity])) {
-    lines.push(`${f.severity.padEnd(6)} ${f.ruleId.padEnd(8)} ${where2(locale, f.location)}  ${t(locale, f.messageKey, f.params)}`);
+  const lines2 = [t(locale, "cli.header", { tool: r.tool, read: c.inspected, listed: c.discovered, seconds: (r.elapsedMs / 1e3).toFixed(1) })];
+  const st = r.report.metrics.stack;
+  if (st && (st.languages.length || st.packageManagers.length)) {
+    const langs = st.languages.slice(0, 6).map((l) => `${l.name} ${l.files}`).join(", ") + (st.languages.length > 6 ? ` ${t(locale, "stack.more", { count: st.languages.length - 6 })}` : "");
+    const parts = [langs, st.packageManagers.map((p) => p.name).join(", "), [...st.frameworks, ...st.databases, ...st.infrastructure].map((x) => x.name).join(", ")].filter(Boolean);
+    lines2.push(`${t(locale, "stack.title")}: ${parts.join(" \xB7 ")}`);
+    if (st.detectedOnly) lines2.push(t(locale, "stack.detectedOnlyCount", { count: st.detectedOnly }));
   }
-  if (!r.findings.length) lines.push(t(locale, "report.noFindings"));
+  lines2.push("");
+  for (const f of [...r.findings].sort((a, b2) => rank[a.severity] - rank[b2.severity])) {
+    lines2.push(`${f.severity.padEnd(6)} ${f.ruleId.padEnd(8)} ${where2(locale, f.location)}  ${t(locale, f.messageKey, f.params)}`);
+  }
+  if (!r.findings.length) lines2.push(t(locale, "report.noFindings"));
   const b = r.bySeverity;
-  lines.push("", t(locale, "cli.summary", { findings: r.findings.length, high: b.high, medium: b.medium, low: b.low, info: b.info, passed: r.passed, evaluated: r.evaluated }));
-  if (c.partial) lines.push(t(locale, "cli.partial", { reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params)).join(" ") || t(locale, "cli.partialUnknown") }));
-  if (r.listing.skippedSymlinks) lines.push(t(locale, "cli.symlinks", { count: r.listing.skippedSymlinks }));
+  lines2.push("", t(locale, "cli.summary", { findings: r.findings.length, high: b.high, medium: b.medium, low: b.low, info: b.info, passed: r.passed, evaluated: r.evaluated }));
+  if (c.partial) lines2.push(t(locale, "cli.partial", { reasons: c.reasons.map((x) => t(locale, `coverage.${x.code}`, x.params)).join(" ") || t(locale, "cli.partialUnknown") }));
+  if (r.listing.skippedSymlinks) lines2.push(t(locale, "cli.symlinks", { count: r.listing.skippedSymlinks }));
   const unverified = r.report.rules.reduce((n, x) => n + x.unverified.length, 0);
   if (c.excluded || unverified) {
     const reasons = Object.entries(c.excludedByReason).map(([k, n]) => `${t(locale, `exclusion.${k}`)} ${n}`).join(", ");
-    lines.push(t(locale, "cli.notInspected", { excluded: c.excluded, reasons: reasons || "-", unverified }));
+    lines2.push(t(locale, "cli.notInspected", { excluded: c.excluded, reasons: reasons || "-", unverified }));
   }
-  if (r.findings.length) lines.push(t(locale, "cli.ruleDetails", { url: RULES_URL(locale, r.findings[0].ruleId).replace(/#.*$/, "") }));
-  return lines.join("\n") + "\n";
+  if (c.ignoredDirectories?.length) {
+    const names = c.ignoredDirectories.slice(0, 5).join(", ") + (c.ignoredDirectories.length > 5 ? ", \u2026" : "");
+    lines2.push(t(locale, "cli.ignoredDirectories", { count: c.ignoredDirectories.length, names }));
+  }
+  if (r.findings.length) lines2.push(t(locale, "cli.ruleDetails", { url: RULES_URL(locale, r.findings[0].ruleId).replace(/#.*$/, "") }));
+  return lines2.join("\n") + "\n";
 }
 function fsReason(e, locale = "en") {
   const code2 = e.code;
@@ -13132,7 +15913,7 @@ function progressPrinter(io) {
   };
 }
 async function main(argv, io) {
-  const p = parse2(argv);
+  const p = parse3(argv);
   if (typeof p === "string") {
     io.err(`${p}
 Run "reporefit help" for usage.
@@ -13213,9 +15994,9 @@ Run "reporefit help" for usage.
   } else if (command === "report") {
     const dir = opts.out ?? ".";
     if (!prepareFolder(io, locale, dir)) return 2;
-    if (!writeOutput(io, locale, join4(dir, "reporefit-report.md"), renderMarkdownReport(r.report, locale))) return 2;
-    if (!writeOutput(io, locale, join4(dir, "reporefit-report.json"), renderJsonReport(r.report))) return 2;
-    io.out(t(locale, "cli.wroteReport", { md: join4(dir, "reporefit-report.md"), json: join4(dir, "reporefit-report.json") }) + "\n");
+    if (!writeOutput(io, locale, join6(dir, "reporefit-report.md"), renderMarkdownReport(r.report, locale))) return 2;
+    if (!writeOutput(io, locale, join6(dir, "reporefit-report.json"), renderJsonReport(r.report))) return 2;
+    io.out(t(locale, "cli.wroteReport", { md: join6(dir, "reporefit-report.md"), json: join6(dir, "reporefit-report.json") }) + "\n");
   } else if (command === "badge") {
     const file = opts.out ?? "reporefit-badge.svg";
     if (!writeOutput(io, locale, file, badgeFor(r))) return 2;
